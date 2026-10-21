@@ -1,0 +1,282 @@
+import Foundation
+
+// Wire protocol between Host and Speakers (TCP).
+// Frame: [UInt32 big-endian length of (type + payload)] [UInt8 type] [payload]
+// Control payloads are JSON; audio payload is binary (see AudioChunk).
+
+public let wireProtocolVersion = 1
+public let bonjourServiceType = "_macaudiosync._tcp"
+/// Upper bound for one framed message (type + payload). Larger frames are a protocol error.
+public let wireMaxMessageBytes = 4 * 1024 * 1024
+
+public enum ChannelMode: Int, Codable, CaseIterable, Sendable {
+    case stereo = 0, left = 1, right = 2, mono = 3, swapped = 4
+
+    public var label: String {
+        switch self {
+        case .stereo: return "Stereo"
+        case .left: return "Left"
+        case .right: return "Right"
+        case .mono: return "Mono"
+        case .swapped: return "Swapped"
+        }
+    }
+}
+
+/// A run of stream frames mapped onto the Host clock:
+/// frame f is heard at `anchorHostNs + (f - anchorFrame) * 1e9 / framesPerSecond`.
+/// Valid frames: [startFrame, endFrame) — endFrame nil while open.
+public struct SegmentInfo: Codable, Equatable, Sendable {
+    public var id: UInt64
+    public var startFrame: Int64
+    public var endFrame: Int64?
+    public var anchorHostNs: Int64
+    public var anchorFrame: Double
+    public var framesPerSecond: Double
+
+    public init(id: UInt64, startFrame: Int64, endFrame: Int64?, anchorHostNs: Int64,
+                anchorFrame: Double, framesPerSecond: Double) {
+        self.id = id
+        self.startFrame = startFrame
+        self.endFrame = endFrame
+        self.anchorHostNs = anchorHostNs
+        self.anchorFrame = anchorFrame
+        self.framesPerSecond = framesPerSecond
+    }
+
+    /// Stream frame (fractional) heard at host time `hostNs`, ignoring the valid range.
+    public func frame(atHostNs hostNs: Int64) -> Double {
+        anchorFrame + Double(hostNs - anchorHostNs) * framesPerSecond / 1e9
+    }
+
+    /// Host time at which `frame` is heard.
+    public func hostNs(atFrame frame: Double) -> Int64 {
+        anchorHostNs + Int64(((frame - anchorFrame) * 1e9 / framesPerSecond).rounded())
+    }
+
+    public func contains(frame: Double) -> Bool {
+        frame >= Double(startFrame) && (endFrame.map { frame < Double($0) } ?? true)
+    }
+}
+
+/// One track's placement in the stream, for "now playing" display on every device.
+/// The track's position p (seconds) is at stream frame `streamStartFrame + (p - trackOffsetSec) * rate`
+/// within the segment containing `streamStartFrame`.
+public struct TrackSpan: Codable, Equatable, Sendable {
+    public var streamStartFrame: Int64
+    public var trackOffsetSec: Double
+    public var title: String
+    public var artist: String?
+    public var durationSec: Double?
+
+    public init(streamStartFrame: Int64, trackOffsetSec: Double, title: String, artist: String?, durationSec: Double?) {
+        self.streamStartFrame = streamStartFrame
+        self.trackOffsetSec = trackOffsetSec
+        self.title = title
+        self.artist = artist
+        self.durationSec = durationSec
+    }
+}
+
+public struct HelloMsg: Codable, Equatable, Sendable {
+    public var proto: Int
+    public var deviceName: String
+    public var deviceID: String
+    public var appVersion: String
+    public init(proto: Int = wireProtocolVersion, deviceName: String, deviceID: String, appVersion: String) {
+        self.proto = proto; self.deviceName = deviceName; self.deviceID = deviceID; self.appVersion = appVersion
+    }
+}
+
+public struct WelcomeMsg: Codable, Equatable, Sendable {
+    public var proto: Int
+    public var hostName: String
+    public var sessionID: String
+    /// UDP port of the Host's clock server.
+    public var timePort: UInt16
+    public init(proto: Int = wireProtocolVersion, hostName: String, sessionID: String, timePort: UInt16) {
+        self.proto = proto; self.hostName = hostName; self.sessionID = sessionID; self.timePort = timePort
+    }
+}
+
+/// Complete set of segments that may still be heard (Host prunes finished ones). Idempotent.
+public struct TimelineMsg: Codable, Equatable, Sendable {
+    public var segments: [SegmentInfo]
+    public init(segments: [SegmentInfo]) { self.segments = segments }
+}
+
+public enum SourceKind: String, Codable, Sendable {
+    case none, files, systemAudio, clicks
+}
+
+public struct NowPlayingMsg: Codable, Equatable, Sendable {
+    public var source: SourceKind
+    public var isPlaying: Bool
+    /// Most recent spans first is NOT required; receivers pick the span with the largest
+    /// streamStartFrame <= current position.
+    public var tracks: [TrackSpan]
+    public init(source: SourceKind, isPlaying: Bool, tracks: [TrackSpan]) {
+        self.source = source; self.isPlaying = isPlaying; self.tracks = tracks
+    }
+}
+
+/// Speaker → Host, about once per second.
+public struct StatusMsg: Codable, Equatable, Sendable {
+    public var clockSynced: Bool
+    public var clockRttMs: Double
+    public var clockJitterMs: Double
+    public var syncErrorMs: Double
+    public var playing: Bool
+    public var bufferedMs: Double
+    public var underruns: UInt64
+    public var channelMode: ChannelMode
+    public var volume: Float
+    public var trimMs: Double
+    public var outputDevice: String
+    public var outputLatencyMs: Double
+
+    public init(clockSynced: Bool, clockRttMs: Double, clockJitterMs: Double, syncErrorMs: Double,
+                playing: Bool, bufferedMs: Double, underruns: UInt64, channelMode: ChannelMode,
+                volume: Float, trimMs: Double, outputDevice: String, outputLatencyMs: Double) {
+        self.clockSynced = clockSynced; self.clockRttMs = clockRttMs; self.clockJitterMs = clockJitterMs
+        self.syncErrorMs = syncErrorMs; self.playing = playing; self.bufferedMs = bufferedMs
+        self.underruns = underruns; self.channelMode = channelMode; self.volume = volume
+        self.trimMs = trimMs; self.outputDevice = outputDevice; self.outputLatencyMs = outputLatencyMs
+    }
+}
+
+/// Binary audio payload: [Int64 LE startFrame][UInt32 LE frameCount][Int16 LE interleaved stereo × frameCount]
+public struct AudioChunk: Equatable, Sendable {
+    public var startFrame: Int64
+    public var frameCount: Int
+    /// Interleaved stereo Int16 little-endian, exactly frameCount * 4 bytes.
+    public var samples: Data
+    public init(startFrame: Int64, frameCount: Int, samples: Data) {
+        self.startFrame = startFrame; self.frameCount = frameCount; self.samples = samples
+    }
+}
+
+public enum WireMessage: Equatable, Sendable {
+    case hello(HelloMsg)
+    case welcome(WelcomeMsg)
+    case timeline(TimelineMsg)
+    case audio(AudioChunk)
+    case nowPlaying(NowPlayingMsg)
+    case status(StatusMsg)
+    case bye(String)
+    case ping(Int64)
+
+    var typeByte: UInt8 {
+        switch self {
+        case .hello: return 1
+        case .welcome: return 2
+        case .timeline: return 3
+        case .audio: return 4
+        case .nowPlaying: return 5
+        case .status: return 6
+        case .bye: return 7
+        case .ping: return 8
+        }
+    }
+}
+
+public enum WireError: Error, Equatable {
+    case messageTooLarge(Int)
+    case unknownType(UInt8)
+    case malformed(String)
+}
+
+public enum WireCodec {
+    private static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = []
+        return e
+    }()
+
+    /// Encode a message including the length prefix.
+    public static func encode(_ message: WireMessage) -> Data {
+        var payload = Data()
+        switch message {
+        case .hello(let m): payload = (try? encoder.encode(m)) ?? Data()
+        case .welcome(let m): payload = (try? encoder.encode(m)) ?? Data()
+        case .timeline(let m): payload = (try? encoder.encode(m)) ?? Data()
+        case .nowPlaying(let m): payload = (try? encoder.encode(m)) ?? Data()
+        case .status(let m): payload = (try? encoder.encode(m)) ?? Data()
+        case .bye(let reason): payload = Data(reason.utf8)
+        case .ping(let t):
+            var le = t.littleEndian
+            payload = Data(bytes: &le, count: 8)
+        case .audio(let chunk):
+            payload.reserveCapacity(12 + chunk.samples.count)
+            var start = chunk.startFrame.littleEndian
+            var count = UInt32(chunk.frameCount).littleEndian
+            payload.append(Data(bytes: &start, count: 8))
+            payload.append(Data(bytes: &count, count: 4))
+            payload.append(chunk.samples)
+        }
+        var out = Data(capacity: 5 + payload.count)
+        var len = UInt32(1 + payload.count).bigEndian
+        out.append(Data(bytes: &len, count: 4))
+        out.append(message.typeByte)
+        out.append(payload)
+        return out
+    }
+
+    /// Decode one message body (type byte + payload, without the length prefix).
+    public static func decode(body: Data) throws -> WireMessage {
+        guard let type = body.first else { throw WireError.malformed("empty body") }
+        let payload = body.dropFirst()
+        let decoder = JSONDecoder()
+        do {
+            switch type {
+            case 1: return .hello(try decoder.decode(HelloMsg.self, from: payload))
+            case 2: return .welcome(try decoder.decode(WelcomeMsg.self, from: payload))
+            case 3: return .timeline(try decoder.decode(TimelineMsg.self, from: payload))
+            case 4:
+                guard payload.count >= 12 else { throw WireError.malformed("audio header") }
+                let base = payload.startIndex
+                let start = payload.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: Int64.self)) }
+                let count = payload.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
+                let samples = payload[(base + 12)...]
+                guard samples.count == Int(count) * 4 else { throw WireError.malformed("audio length") }
+                return .audio(AudioChunk(startFrame: start, frameCount: Int(count), samples: Data(samples)))
+            case 5: return .nowPlaying(try decoder.decode(NowPlayingMsg.self, from: payload))
+            case 6: return .status(try decoder.decode(StatusMsg.self, from: payload))
+            case 7: return .bye(String(decoding: payload, as: UTF8.self))
+            case 8:
+                guard payload.count == 8 else { throw WireError.malformed("ping") }
+                let t = payload.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: Int64.self)) }
+                return .ping(t)
+            default: throw WireError.unknownType(type)
+            }
+        } catch let e as WireError {
+            throw e
+        } catch {
+            throw WireError.malformed("json: \(error)")
+        }
+    }
+}
+
+/// Incremental de-framer for a TCP byte stream.
+public struct WireFramer {
+    private var buffer = Data()
+
+    public init() {}
+
+    /// Append received bytes and return all complete messages. Throws on protocol errors
+    /// (the connection should then be closed).
+    public mutating func push(_ data: Data) throws -> [WireMessage] {
+        buffer.append(data)
+        var messages: [WireMessage] = []
+        while buffer.count >= 4 {
+            let b = buffer.startIndex
+            let len = Int(buffer[b]) << 24 | Int(buffer[b + 1]) << 16 | Int(buffer[b + 2]) << 8 | Int(buffer[b + 3])
+            guard len >= 1, len <= wireMaxMessageBytes else { throw WireError.messageTooLarge(len) }
+            guard buffer.count >= 4 + len else { break }
+            let body = buffer.subdata(in: (b + 4)..<(b + 4 + len))
+            buffer.removeSubrange(b..<(b + 4 + len))
+            messages.append(try WireCodec.decode(body: body))
+        }
+        return messages
+    }
+}
