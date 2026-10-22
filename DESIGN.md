@@ -19,7 +19,11 @@ are **Speakers**. The Host can also play locally (default on).
   `SO_TIMESTAMP_MONOTONIC` → kernel receive timestamps in mach ticks (t1 on host, t3 on client).
   Client polls every 50 ms for the first 2 s, then every 250 ms. Estimator keeps a ~30 s window,
   selects the lowest-RTT third of samples, fits offset(t) by least squares (offset + skew).
-  Speaker stays silent until the estimator has converged.
+  Speaker stays silent until the estimator has converged: >= 12 samples and either a trustworthy
+  estimate (jitter <= 1 ms and minRtt/2 + jitter <= 4 ms) or 3 s of samples. A forged reply can't
+  trap (bounded host times, saturating conversions). The Host answers from the exact address it
+  was asked on (IPV6_PKTINFO), so multi-homed Hosts work. After sleep/wake (or an estimate jump
+  > 20 ms) the Speaker restarts clock sync and stays silent until re-converged.
 
 ## Stream model
 - Audio stream = Float32 stereo frames with a **global frame counter** that never resets during
@@ -41,7 +45,11 @@ are **Speakers**. The Host can also play locally (default on).
 - Timeline published to the audio thread via a seqlock, already converted to *local* ns.
 - Per callback: heard time `t = outputHostTime + deviceLatency + streamLatency - trim`;
   pick segment covering t; `target = anchorFrame + (t - anchorLocalNs) * framesPerNs`.
-  PI servo adjusts the resampling ratio (feed-forward `framesPerNs*1e9/outRate`, clamp ±1000 ppm)
+  PI servo adjusts the resampling ratio. Feed-forward = `framesPerNs` × the *measured* local ns per
+  output frame (device-rate estimator over a 20–40 s sliding baseline of callback timestamps /
+  mSampleTime), so device-vs-mach-clock drift never has to be learned by the integrator; the
+  integrator survives segment changes and only resets via `sc_renderer_reset_state` (output
+  restart); anti-windup pauses integration while saturated or after phase steps. Clamp ±1000 ppm.
   so `readPos` tracks `target`; |error| > 8 ms or segment change → jump with crossfade.
 - Resampler: 64-tap Kaiser windowed sinc, 512-phase polyphase table with linear phase interpolation,
   cutoff 0.96·min(1, outRate/inRate). Handles drift and 44.1↔48 k.
@@ -55,7 +63,21 @@ are **Speakers**. The Host can also play locally (default on).
 - Speaker → Host status every 1 s (sync error, offset quality, buffer, underruns) shown on Host.
 
 ## Source: system audio
-- `CATapDescription(stereoGlobalTapButExcludeProcesses: [own process])`, `muteBehavior = .mutedWhenTapped`
+- Tap scoped to the current default output device (`CATapDescription(excludingProcesses: [own],
+  deviceUID:, stream:)`, mixdown stereo), `muteBehavior = .mutedWhenTapped`; only the tap's stream
+  is enabled on the aggregate (the device's own inputs/microphone never run).
   → originals are muted and re-played in sync by every device (incl. the Host). Private aggregate
   device with the tap, IOProc writes into the Host ring; capture timestamps drive the segment anchor.
 - Refuses to start if the own process object can't be resolved (would cause a feedback loop).
+
+## Access control
+- Host option "Ask before new Macs connect" (default on in the app): an unknown Speaker gets
+  `pending` after `hello` and nothing else until the Host user allows it (remembered by device ID)
+  or denies it (`bye("not accepted")`, the Speaker stops retrying). At most 16 peers, 8 pending.
+- This is consent, not cryptography: the stream is unencrypted PCM on the LAN and device IDs are
+  sent in clear text.
+
+## Stopping
+- Stopping hosting, switching sources, or quitting ends the open segment at now + 250 ms so every
+  device fades out, waits for that to play, then tears down. A Speaker that disconnects publishes
+  an empty timeline (renderer fades the vanished segment) before detaching its ring.

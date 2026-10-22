@@ -46,12 +46,31 @@ public struct SegmentInfo: Codable, Equatable, Sendable {
 
     /// Stream frame (fractional) heard at host time `hostNs`, ignoring the valid range.
     public func frame(atHostNs hostNs: Int64) -> Double {
-        anchorFrame + Double(hostNs - anchorHostNs) * framesPerSecond / 1e9
+        let (delta, overflow) = hostNs.subtractingReportingOverflow(anchorHostNs)
+        let deltaNs = overflow ? Double(hostNs) - Double(anchorHostNs) : Double(delta)
+        return anchorFrame + deltaNs * framesPerSecond / 1e9
     }
 
-    /// Host time at which `frame` is heard.
+    /// Host time at which `frame` is heard (saturating; never traps on hostile values).
     public func hostNs(atFrame frame: Double) -> Int64 {
-        anchorHostNs + Int64(((frame - anchorFrame) * 1e9 / framesPerSecond).rounded())
+        let deltaNs = ((frame - anchorFrame) * 1e9 / framesPerSecond).rounded()
+        guard deltaNs.isFinite else { return anchorHostNs }
+        let clamped = Int64(min(max(deltaNs, -WireLimits.maxTimeNs), WireLimits.maxTimeNs))
+        let (sum, overflow) = anchorHostNs.addingReportingOverflow(clamped)
+        return overflow ? (clamped > 0 ? Int64.max : Int64.min) : sum
+    }
+
+    /// Rejects values a well-behaved Host never sends (protects arithmetic downstream).
+    func validate() throws {
+        guard framesPerSecond.isFinite, (WireLimits.minRate...WireLimits.maxRate).contains(framesPerSecond),
+              anchorFrame.isFinite, abs(anchorFrame) <= WireLimits.maxFrameDouble,
+              (0...WireLimits.maxFrame).contains(startFrame),
+              (0...Int64(WireLimits.maxTimeNs)).contains(anchorHostNs) else {
+            throw WireError.malformed("segment out of range")
+        }
+        if let end = endFrame, !(startFrame...WireLimits.maxFrame).contains(end) {
+            throw WireError.malformed("segment end out of range")
+        }
     }
 
     public func contains(frame: Double) -> Bool {
@@ -165,6 +184,8 @@ public enum WireMessage: Equatable, Sendable {
     case status(StatusMsg)
     case bye(String)
     case ping(Int64)
+    /// Host → Speaker: connected but waiting for the Host user to accept this Mac (human-readable text).
+    case pending(String)
 
     var typeByte: UInt8 {
         switch self {
@@ -176,6 +197,31 @@ public enum WireMessage: Equatable, Sendable {
         case .status: return 6
         case .bye: return 7
         case .ping: return 8
+        case .pending: return 9
+        }
+    }
+}
+
+/// Bounds applied to every decoded message so a hostile peer can't make arithmetic trap.
+enum WireLimits {
+    static let maxFrame: Int64 = 1 << 52
+    static let maxFrameDouble = Double(1 << 52)
+    static let maxTimeNs = Double(1 << 62)
+    static let minRate = 4_000.0
+    static let maxRate = 768_000.0
+    static let maxSegments = 64
+    static let maxTracks = 256
+    static let maxStringBytes = 1024
+}
+
+extension TrackSpan {
+    func validate() throws {
+        guard (0...WireLimits.maxFrame).contains(streamStartFrame),
+              trackOffsetSec.isFinite, abs(trackOffsetSec) < 1e9,
+              durationSec.map({ $0.isFinite && $0 >= 0 && $0 < 1e9 }) ?? true,
+              title.utf8.count <= WireLimits.maxStringBytes,
+              (artist?.utf8.count ?? 0) <= WireLimits.maxStringBytes else {
+            throw WireError.malformed("track span out of range")
         }
     }
 }
@@ -190,6 +236,9 @@ public enum WireCodec {
     private static let encoder: JSONEncoder = {
         let e = JSONEncoder()
         e.outputFormatting = []
+        // Never fail to encode (a NaN in a status field would otherwise yield an empty payload);
+        // decode() validates/sanitizes non-finite values per message type.
+        e.nonConformingFloatEncodingStrategy = .convertToString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
         return e
     }()
 
@@ -203,6 +252,7 @@ public enum WireCodec {
         case .nowPlaying(let m): payload = (try? encoder.encode(m)) ?? Data()
         case .status(let m): payload = (try? encoder.encode(m)) ?? Data()
         case .bye(let reason): payload = Data(reason.utf8)
+        case .pending(let text): payload = Data(text.utf8)
         case .ping(let t):
             var le = t.littleEndian
             payload = Data(bytes: &le, count: 8)
@@ -227,11 +277,26 @@ public enum WireCodec {
         guard let type = body.first else { throw WireError.malformed("empty body") }
         let payload = body.dropFirst()
         let decoder = JSONDecoder()
+        decoder.nonConformingFloatDecodingStrategy = .convertFromString(positiveInfinity: "inf", negativeInfinity: "-inf", nan: "nan")
         do {
             switch type {
-            case 1: return .hello(try decoder.decode(HelloMsg.self, from: payload))
-            case 2: return .welcome(try decoder.decode(WelcomeMsg.self, from: payload))
-            case 3: return .timeline(try decoder.decode(TimelineMsg.self, from: payload))
+            case 1:
+                let msg = try decoder.decode(HelloMsg.self, from: payload)
+                guard [msg.deviceName, msg.deviceID, msg.appVersion].allSatisfy({ $0.utf8.count <= WireLimits.maxStringBytes }) else {
+                    throw WireError.malformed("hello too long")
+                }
+                return .hello(msg)
+            case 2:
+                let msg = try decoder.decode(WelcomeMsg.self, from: payload)
+                guard [msg.hostName, msg.sessionID].allSatisfy({ $0.utf8.count <= WireLimits.maxStringBytes }) else {
+                    throw WireError.malformed("welcome too long")
+                }
+                return .welcome(msg)
+            case 3:
+                let msg = try decoder.decode(TimelineMsg.self, from: payload)
+                guard msg.segments.count <= WireLimits.maxSegments else { throw WireError.malformed("too many segments") }
+                try msg.segments.forEach { try $0.validate() }
+                return .timeline(msg)
             case 4:
                 guard payload.count >= 12 else { throw WireError.malformed("audio header") }
                 let base = payload.startIndex
@@ -239,10 +304,28 @@ public enum WireCodec {
                 let count = payload.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
                 let samples = payload[(base + 12)...]
                 guard samples.count == Int(count) * 4 else { throw WireError.malformed("audio length") }
+                guard (0...WireLimits.maxFrame).contains(start) else { throw WireError.malformed("audio frame out of range") }
                 return .audio(AudioChunk(startFrame: start, frameCount: Int(count), samples: Data(samples)))
-            case 5: return .nowPlaying(try decoder.decode(NowPlayingMsg.self, from: payload))
-            case 6: return .status(try decoder.decode(StatusMsg.self, from: payload))
-            case 7: return .bye(String(decoding: payload, as: UTF8.self))
+            case 5:
+                let msg = try decoder.decode(NowPlayingMsg.self, from: payload)
+                guard msg.tracks.count <= WireLimits.maxTracks else { throw WireError.malformed("too many tracks") }
+                try msg.tracks.forEach { try $0.validate() }
+                return .nowPlaying(msg)
+            case 6:
+                // Display-only values: sanitize instead of dropping the connection.
+                var msg = try decoder.decode(StatusMsg.self, from: payload)
+                func finite(_ v: Double) -> Double { v.isFinite ? v : 0 }
+                msg.clockRttMs = finite(msg.clockRttMs)
+                msg.clockJitterMs = finite(msg.clockJitterMs)
+                msg.syncErrorMs = finite(msg.syncErrorMs)
+                msg.bufferedMs = finite(msg.bufferedMs)
+                msg.trimMs = finite(msg.trimMs)
+                msg.outputLatencyMs = finite(msg.outputLatencyMs)
+                if !msg.volume.isFinite { msg.volume = 0 }
+                msg.outputDevice = String(msg.outputDevice.prefix(WireLimits.maxStringBytes))
+                return .status(msg)
+            case 7: return .bye(String(decoding: payload.prefix(WireLimits.maxStringBytes), as: UTF8.self))
+            case 9: return .pending(String(decoding: payload.prefix(WireLimits.maxStringBytes), as: UTF8.self))
             case 8:
                 guard payload.count == 8 else { throw WireError.malformed("ping") }
                 let t = payload.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: Int64.self)) }

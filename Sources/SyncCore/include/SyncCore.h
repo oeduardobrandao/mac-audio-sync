@@ -104,9 +104,9 @@ typedef enum {
 
 typedef struct {
     double errorNs;          // target - actual read position, in ns. > 0: this device plays late.
-    double correctionPpm;    // current servo rate correction
+    double correctionPpm;    // total rate correction vs nominal (measured device drift + servo)
     double positionFrame;    // current read position (stream frames); NAN when idle
-    double peakLeft;         // post-gain output peak since last get_stats (0...1+)
+    double peakLeft;         // post-gain peak-hold meter: holds 0.3 s, then falls 20 dB/s (0...1+)
     double peakRight;
     uint64_t segmentId;      // active segment id, 0 when idle
     uint64_t underruns;      // callbacks where an active segment lacked data
@@ -125,7 +125,9 @@ sc_renderer *sc_renderer_create(double outputSampleRate, double streamSampleRate
 void sc_renderer_destroy(sc_renderer *r);
 
 /// Attach a ring (or NULL). Returns the previously attached ring once the audio thread is
-/// guaranteed not to touch it any more (waits for an in-flight callback). Non-RT threads only.
+/// guaranteed not to touch it any more (waits for an in-flight callback). If the outgoing ring is
+/// audible, first lets the audio thread fade it out (~10 ms; waits at most 200 ms).
+/// Non-RT threads only.
 sc_ring *sc_renderer_swap_ring(sc_renderer *r, sc_ring *ring);
 /// Rebuild the resampler for a new nominal stream rate (non-RT; swaps tables safely).
 void sc_renderer_set_stream_rate(sc_renderer *r, double streamSampleRate);
@@ -138,10 +140,16 @@ void sc_renderer_set_trim_ns(sc_renderer *r, int64_t ns);
 void sc_renderer_set_volume(sc_renderer *r, float linearGain);
 void sc_renderer_set_channel_mode(sc_renderer *r, sc_channel_mode mode);
 void sc_renderer_set_muted(sc_renderer *r, bool muted);
-/// Snapshot stats (resets the peak meters).
+/// Snapshot stats. Peak meters are a decaying peak-hold published by the audio thread; reading
+/// them is non-destructive, so several pollers may call this.
 void sc_renderer_get_stats(sc_renderer *r, sc_render_stats *out);
+/// Non-RT. Makes the next render callback start from scratch: not playing (so audio resumes with
+/// a fade-in), servo integrator and device-rate estimate cleared. Call after (re)starting the
+/// output unit or switching devices. Lock-free: sets a flag the audio thread consumes.
+void sc_renderer_reset_state(sc_renderer *r);
 
-/// RT entry. outputTimeNs = local ns at which the first frame reaches the hardware
+/// RT entry. Must never run concurrently with itself or sc_renderer_au_callback on the same
+/// renderer (one render thread at a time). outputTimeNs = local ns at which the first frame reaches the hardware
 /// (output latency and trim are added internally). Writes `frames` frames to left/right.
 void sc_renderer_render(sc_renderer *r, int64_t outputTimeNs, uint32_t frames, float *left, float *right);
 /// AURenderCallback for an AUHAL output unit configured with non-interleaved stereo Float32.
@@ -176,6 +184,8 @@ typedef struct {
 int sc_timesync_server_open(uint16_t port, uint16_t *boundPort);
 /// Blocking loop answering requests until *stopFlag becomes non-zero (checked every <=100 ms).
 void sc_timesync_server_run(int fd, volatile int32_t *stopFlag);
+/// Atomically sets *stopFlag (release) so a running sc_timesync_server_run exits.
+void sc_timesync_server_request_stop(volatile int32_t *stopFlag);
 /// Connected UDP client socket with kernel receive timestamps. Returns fd or -1.
 int sc_timesync_client_open(const struct sockaddr *host, socklen_t hostLen);
 /// One request/response. Ignores stale/malformed replies. 0 = ok, -1 = timeout/error.
