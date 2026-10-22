@@ -8,14 +8,14 @@ final class SpeakerSessionTests: XCTestCase {
 
     func testInitialStatusIsIdle() {
         let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)),
-                                     deviceName: "Test Speaker", deviceID: "test-speaker")
+                                     deviceName: "Test Speaker")
         XCTAssertEqual(session.status(), SpeakerStatus())
     }
 
     func testDisconnectBeforeConnectLeavesOutputAlone() {
         // OutputEngine is never touched unless a ring was attached, so this is safe on any backend.
         let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)),
-                                     deviceName: "Test Speaker", deviceID: "test-speaker")
+                                     deviceName: "Test Speaker")
         session.disconnect()
         session.disconnect()
         XCTAssertEqual(session.status().connection, .idle)
@@ -123,6 +123,22 @@ final class SpeakerSessionTests: XCTestCase {
         XCTAssertFalse(normal.awaitingApproval)
     }
 
+    func testPairingCodeIsShownOnlyWhileHeldAndHostKeyPassesThrough() {
+        let key = IdentityKey.generate().fingerprint
+        func status(awaiting: Bool) -> SpeakerStatus {
+            SpeakerSession.makeStatus(connection: .connected, hostName: nil, converged: false, estimate: nil,
+                                      render: RenderStats(), writtenEnd: nil, segments: [], nowPlaying: nil,
+                                      nowLocalNs: 0, awaitingApproval: awaiting, pairingCode: "123 456",
+                                      hostFingerprint: key)
+        }
+        XCTAssertEqual(status(awaiting: true).pairingCode, "123 456")
+        XCTAssertNil(status(awaiting: false).pairingCode, "a code without a held connection means nothing")
+        XCTAssertEqual(status(awaiting: true).hostFingerprint, key)
+        XCTAssertEqual(status(awaiting: false).hostFingerprint, key)
+        XCTAssertNil(SpeakerStatus().pairingCode)
+        XCTAssertNil(SpeakerStatus().hostFingerprint)
+    }
+
     func testClockJumpNeedsMoreThan20msOrTwentyTimesTheJitter() {
         let base = ClockEstimate(offsetNs: 5e9, skew: 10e-6, refLocalNs: 1_000_000_000_000, minRttNs: 1e6,
                                  jitterNs: 1e5, sampleCount: 30)
@@ -153,6 +169,33 @@ final class SpeakerSessionTests: XCTestCase {
                                                               domain: "local.", interface: nil)), "Studio (2)")
         XCTAssertEqual(SpeakerSession.hostLabel(for: .hostPort(host: "192.168.1.5", port: 52740)), "192.168.1.5")
         XCTAssertEqual(SpeakerSession.hostLabel(for: nil), "The Host")
+        // Anyone on the LAN can advertise a service name: it reaches the give-up reasons cleaned.
+        let spoofed = NWEndpoint.service(name: "Studio\u{2028}code 123 456\u{202E}", type: bonjourServiceType,
+                                         domain: "local.", interface: nil)
+        XCTAssertEqual(SpeakerSession.hostLabel(for: spoofed), "Studio code 123 456")
+        XCTAssertEqual(SpeakerSession.declinedReason(host: SpeakerSession.hostLabel(for: spoofed)),
+                       "Studio code 123 456 declined this Mac")
+    }
+
+    func testGiveUpReasonsAreNotDeclines() {
+        let interrupted = SpeakerSession.pairingInterruptedReason(host: "Studio")
+        XCTAssertEqual(interrupted, "Pairing with Studio was interrupted too often. Click Connect to try again.")
+        let late = SpeakerSession.notAcceptedInTimeReason(host: "Studio", timeout: 600)
+        XCTAssertEqual(late, "Studio didn't accept this Mac within 10 minutes. Click Connect to try again.")
+        XCTAssertEqual(SpeakerSession.notAcceptedInTimeReason(host: "H", timeout: 60),
+                       "H didn't accept this Mac within 1 minute. Click Connect to try again.")
+        XCTAssertEqual(SpeakerSession.notAcceptedInTimeReason(host: "H", timeout: 90),
+                       "H didn't accept this Mac within 90 seconds. Click Connect to try again.")
+        XCTAssertEqual(SpeakerSession.notAcceptedInTimeReason(host: "H", timeout: 1),
+                       "H didn't accept this Mac within 1 second. Click Connect to try again.")
+        // Stopping, but not the Host's user saying no.
+        XCTAssertFalse(AppModel.isDeclined(interrupted))
+        XCTAssertFalse(AppModel.isDeclined(late))
+
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Defaults")
+        XCTAssertEqual(session.pairingAttemptsPerConnect, 3)
+        XCTAssertEqual(session.approvalTimeout, 600)
+        XCTAssertFalse(session.status().stoppedRetrying)
     }
 
     func testSystemSleepCounterIsSane() {
@@ -172,30 +215,38 @@ final class SpeakerSessionTests: XCTestCase {
         try output.start()
         defer { output.stop() }
 
-        let session = SpeakerSession(output: output, deviceName: "Held Speaker", deviceID: "test-held")
+        let session = SpeakerSession(output: output, deviceName: "Held Speaker")
+        let key = session.identity.fingerprint
         session.handshakeTimeoutNs = 300_000_000
         session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         defer { session.disconnect() }
 
-        let held = waitForStatus(session, timeout: 5) { $0.awaitingApproval }
+        let held = waitForStatus(session, timeout: 5) { $0.awaitingApproval && $0.hostFingerprint != nil }
         XCTAssertTrue(held.awaitingApproval, "\(held)")
         XCTAssertEqual(held.connection, .connected)
-        XCTAssertEqual(server.pendingSpeakers.map(\.id), ["test-held"])
+        XCTAssertEqual(server.pendingSpeakers.map(\.id), [key])
+        // The code the Host's user compares, and the Host key the handshake proved.
+        XCTAssertNotNil(held.pairingCode)
+        XCTAssertEqual(held.pairingCode, server.pendingSpeakers.first?.code)
+        XCTAssertEqual(held.hostFingerprint, server.identityFingerprint)
 
         // Several handshake timeouts later the held connection is still the same one.
         waitUntil(timeout: 1.5) { false }
         let still = session.status()
         XCTAssertTrue(still.awaitingApproval, "\(still)")
         XCTAssertEqual(still.connection, .connected)
-        XCTAssertEqual(server.pendingSpeakers.map(\.id), ["test-held"])
+        XCTAssertEqual(server.pendingSpeakers.map(\.id), [key])
         XCTAssertFalse(still.clockSynced)
+        XCTAssertEqual(still.pairingCode, held.pairingCode, "one code per connection")
 
-        server.approve(deviceID: "test-held")
+        server.approve(fingerprint: key)
         let joined = waitForStatus(session, timeout: 5) { s in s.clockSynced && s.hostName != nil }
         XCTAssertFalse(joined.awaitingApproval, "\(joined)")
+        XCTAssertNil(joined.pairingCode, "\(joined)")
+        XCTAssertEqual(joined.hostFingerprint, server.identityFingerprint)
         XCTAssertEqual(joined.hostName, "Approval Host")
         XCTAssertTrue(joined.clockSynced, "\(joined)")
-        XCTAssertEqual(server.speakers.map(\.id), ["test-held"])
+        XCTAssertEqual(server.speakers.map(\.id), [key])
     }
 
     func testDeclinedSpeakerStopsRetrying() throws {
@@ -205,15 +256,19 @@ final class SpeakerSessionTests: XCTestCase {
         try output.start()
         defer { output.stop() }
 
-        let session = SpeakerSession(output: output, deviceName: "Unwanted Speaker", deviceID: "test-unwanted")
+        let session = SpeakerSession(output: output, deviceName: "Unwanted Speaker")
         session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         defer { session.disconnect() }
         XCTAssertTrue(waitUntil(timeout: 5) { session.status().awaitingApproval })
 
-        server.deny(deviceID: "test-unwanted")
+        // deny() sends a sealed bye("not accepted"): authenticated, so it counts as a decline.
+        server.deny(fingerprint: session.identity.fingerprint)
         let declined = waitForStatus(session, timeout: 5) { $0.connection != .connected }
         XCTAssertEqual(declined.connection, .failed("127.0.0.1 declined this Mac"))
+        XCTAssertTrue(AppModel.isDeclined("127.0.0.1 declined this Mac"))
+        XCTAssertTrue(declined.stoppedRetrying)
         XCTAssertFalse(declined.awaitingApproval)
+        XCTAssertNil(declined.pairingCode)
 
         // No retry knocks again (retries run every 2 s).
         waitUntil(timeout: 2.5) { false }
@@ -223,6 +278,236 @@ final class SpeakerSessionTests: XCTestCase {
         // The user can still try again explicitly.
         session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         XCTAssertTrue(waitUntil(timeout: 5) { session.status().awaitingApproval })
+        XCTAssertFalse(session.status().stoppedRetrying)
+    }
+
+    func testPairingIsAnsweredAtMostThreeTimesPerConnect() throws {
+        // Something in the middle that never lets an exchange finish, hoping for a lucky code.
+        let host = try PairingHost { _, link in link.close() }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!)
+
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Interrupted")
+        session.retryDelay = 0.1
+        session.connect(to: endpoint)
+        defer { session.disconnect() }
+
+        let reason = SpeakerSession.pairingInterruptedReason(host: "127.0.0.1")
+        let stopped = waitForStatus(session, timeout: 10) { $0.stoppedRetrying }
+        XCTAssertEqual(stopped.connection, .failed(reason), "\(stopped)")
+        XCTAssertNil(stopped.pairingCode)
+        // Retries don't reset the count: three nonces, then a fourth commitment that got none.
+        XCTAssertEqual(host.nonces, 3)
+        XCTAssertEqual(host.hellos, 4)
+
+        // Stopped for good, without anything more on the wire.
+        waitUntil(timeout: 1) { false }
+        XCTAssertEqual(host.hellos, 4)
+        XCTAssertEqual(host.nonces, 3)
+        XCTAssertEqual(session.status().connection, .failed(reason))
+
+        // The user clicking Connect again: three more.
+        session.connect(to: endpoint)
+        XCTAssertTrue(waitUntil(timeout: 10) { host.hellos == 8 && session.status().stoppedRetrying })
+        XCTAssertEqual(host.nonces, 6)
+    }
+
+    func testApprovalWaitIsBoundedAcrossReconnects() throws {
+        // Holds every connection for 0.4 s and then drops it, so each reconnect brings a new
+        // `pending` (and a new code) — none of which may restart the wait.
+        let host = try PairingHost { _, link in
+            link.revealAndHold()
+            link.close(after: 0.4)
+        }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!)
+
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Held")
+        session.retryDelay = 0.1
+        session.pairingAttemptsPerConnect = 100
+        session.approvalTimeout = 1
+        session.connect(to: endpoint)
+        defer { session.disconnect() }
+        XCTAssertTrue(waitUntil(timeout: 5) { session.status().pairingCode != nil })
+
+        // A wait that restarted on every `pending` would never reach 1 s.
+        let stopped = waitForStatus(session, timeout: 6) { $0.stoppedRetrying }
+        XCTAssertEqual(stopped.connection,
+                       .failed("127.0.0.1 didn't accept this Mac within 1 second. Click Connect to try again."),
+                       "\(stopped)")
+        XCTAssertGreaterThanOrEqual(host.nonces, 2, "it did reconnect while waiting")
+        XCTAssertFalse(stopped.awaitingApproval)
+        XCTAssertNil(stopped.pairingCode)
+        let seen = host.hellos
+        waitUntil(timeout: 0.5) { false }
+        XCTAssertEqual(host.hellos, seen, "no retry after giving up")
+    }
+
+    func testWelcomeRestartsTheApprovalClock() throws {
+        // First connection: held 1.6 s, then admitted, then lost. Second: held until it gives up.
+        let host = try PairingHost { index, link in
+            link.revealAndHold()
+            guard index == 0 else { return }
+            link.send(.welcome(WelcomeMsg(hostName: "Fake Host", sessionID: "s", timePort: 1)), after: 1.6)
+            link.close(after: 1.8)
+        }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!)
+        let output = OutputEngine(backend: .virtual(wavURL: nil))
+        try output.start()
+        defer { output.stop() }
+
+        let session = SpeakerSession(output: output, deviceName: "Admitted Once")
+        session.retryDelay = 0.1
+        session.approvalTimeout = 2
+        session.connect(to: endpoint)
+        defer { session.disconnect() }
+
+        XCTAssertTrue(waitUntil(timeout: 8) { host.nonces == 2 && session.status().awaitingApproval },
+                      "\(session.status())")
+        // Without the restart, the first wait's 2 s would have run out a moment after this second
+        // `pending` (about 2 s after the first).
+        waitUntil(timeout: 0.6) { false }
+        XCTAssertTrue(session.status().awaitingApproval, "\(session.status())")
+        XCTAssertFalse(session.status().stoppedRetrying)
+        // Its own 2 s run out in the end.
+        let stopped = waitForStatus(session, timeout: 5) { $0.stoppedRetrying }
+        XCTAssertEqual(stopped.connection, .failed(SpeakerSession.notAcceptedInTimeReason(host: "127.0.0.1", timeout: 2)))
+    }
+
+    func testWelcomesDoNotResetThePairingCount() throws {
+        // A relay that answers every exchange with a fake welcome and then drops the connection:
+        // were the count reset with the approval clock, each reconnect would bring a fresh code.
+        let host = try PairingHost { _, link in
+            link.revealAndHold()
+            link.send(.welcome(WelcomeMsg(hostName: "Fake Host", sessionID: "s", timePort: 1)), after: 0.2)
+            link.close(after: 0.3)
+        }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let output = OutputEngine(backend: .virtual(wavURL: nil))
+        try output.start()
+        defer { output.stop() }
+
+        let session = SpeakerSession(output: output, deviceName: "Welcomed Often")
+        session.retryDelay = 0.1
+        session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!))
+        defer { session.disconnect() }
+
+        let stopped = waitForStatus(session, timeout: 10) { $0.stoppedRetrying }
+        XCTAssertEqual(stopped.connection, .failed(SpeakerSession.pairingInterruptedReason(host: "127.0.0.1")),
+                       "\(stopped)")
+        XCTAssertEqual(host.nonces, 3)
+        XCTAssertEqual(host.hellos, 4)
+    }
+
+    func testFailureReasonsFromTheNetworkAreCleanedAndCut() throws {
+        // A Host (anyone can advertise one) whose message the codec rejects: the decoder's own text
+        // would quote the value, bidi override and all, at any length.
+        let source = "Studio\u{202E}" + String(repeating: "x", count: 100_000)
+        let body = Data([5]) + Data(#"{"source":"\#(source)","isPlaying":false,"tracks":[]}"#.utf8)
+        let host = try PairingHost { _, link in link.send(body: body) }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Fooled")
+        session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!))
+        defer { session.disconnect() }
+        let lost = waitForStatus(session, timeout: 5) { status in
+            if case .failed = status.connection { return true }
+            return false
+        }
+        XCTAssertEqual(lost.connection, .failed(#"protocol error: malformed("json: invalid value at source")"#), "\(lost)")
+
+        // A sealed bye as long as the codec allows: the whole reason is cut, not just the Host's part.
+        let long = try PairingHost { _, link in link.send(.bye(String(repeating: "\u{202E}y ", count: 400))) }
+        defer { long.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { long.port != nil })
+        session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(long.port))!))
+        let told = waitForStatus(session, timeout: 5) { status in
+            if case .failed(let reason) = status.connection { return reason.hasPrefix("Host ended") }
+            return false
+        }
+        guard case .failed(let reason) = told.connection else { return XCTFail("\(told)") }
+        XCTAssertLessThanOrEqual(reason.count, SpeakerSession.maxReasonCharacters)
+        XCTAssertTrue(reason.hasPrefix("Host ended the session: y y "), reason)
+        XCTAssertFalse(reason.unicodeScalars.contains { $0.properties.generalCategory == .format }, reason)
+    }
+
+    func testHostByeTextIsCleanedBeforeItIsShown() throws {
+        let host = try PairingHost { _, link in link.send(.bye("going\u{202E} away\n\u{200B}now")) }
+        defer { host.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { host.port != nil })
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Told Off")
+        session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(host.port))!))
+        defer { session.disconnect() }
+        let lost = waitForStatus(session, timeout: 5) { status in
+            if case .failed = status.connection { return true }
+            return false
+        }
+        XCTAssertEqual(lost.connection, .failed("Host ended the session: going away now"), "\(lost)")
+        XCTAssertFalse(lost.stoppedRetrying, "a Host that ends the session may be restarting")
+    }
+
+    func testSpeakerStopsWaitingAndTheHostDropsItsRow() throws {
+        let (server, port) = try makeApprovalHost()
+        defer { server.stop() }
+        let endpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
+        let session = SpeakerSession(output: OutputEngine(backend: .virtual(wavURL: nil)), deviceName: "Ignored")
+        session.approvalTimeout = 1
+        session.connect(to: endpoint)
+        defer { session.disconnect() }
+        XCTAssertTrue(waitUntil(timeout: 5) { session.status().awaitingApproval && server.pendingSpeakers.count == 1 })
+
+        let stopped = waitForStatus(session, timeout: 5) { $0.stoppedRetrying }
+        let reason = "127.0.0.1 didn't accept this Mac within 1 second. Click Connect to try again."
+        XCTAssertEqual(stopped.connection, .failed(reason), "\(stopped)")
+        XCTAssertFalse(AppModel.isDeclined(reason))
+        // It said bye, so the row goes at once; no retry brings it back (retries run every 2 s).
+        XCTAssertTrue(waitUntil(timeout: 3) { server.pendingSpeakers.isEmpty })
+        waitUntil(timeout: 2.5) { false }
+        XCTAssertTrue(server.pendingSpeakers.isEmpty)
+        XCTAssertEqual(session.status().connection, .failed(reason))
+
+        // Connect again: a fresh wait.
+        session.connect(to: endpoint)
+        XCTAssertTrue(waitUntil(timeout: 5) { session.status().awaitingApproval && server.pendingSpeakers.count == 1 })
+        XCTAssertFalse(session.status().stoppedRetrying)
+    }
+
+    func testPlaintextRefusalIsRetriedNotTakenForADecline() throws {
+        // Anyone on the LAN can answer before the handshake with a plaintext "not accepted".
+        let forger = try RefusingListener(bye: SecureChannel.plaintextBye(HostServer.notAcceptedReason))
+        defer { forger.cancel() }
+        XCTAssertTrue(waitUntil(timeout: 5) { forger.port != nil })
+        let output = OutputEngine(backend: .virtual(wavURL: nil))
+        try output.start()
+        defer { output.stop() }
+
+        let session = SpeakerSession(output: output, deviceName: "Refused Speaker")
+        session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: try XCTUnwrap(forger.port))!))
+        defer { session.disconnect() }
+
+        let refused = waitForStatus(session, timeout: 5) { $0.connection == .failed("refused by host") }
+        XCTAssertEqual(refused.connection, .failed("refused by host"), "\(refused)")
+        XCTAssertFalse(refused.stoppedRetrying)
+        XCTAssertFalse(refused.awaitingApproval)
+        XCTAssertNil(refused.pairingCode)
+        XCTAssertNil(refused.hostFingerprint, "no handshake, no Host key")
+        XCTAssertFalse(AppModel.isDeclined("refused by host"))
+
+        // Retried like any lost connection (every 2 s), not given up on.
+        XCTAssertTrue(waitUntil(timeout: 6) { forger.connections >= 3 }, "\(forger.connections) connection(s)")
+        XCTAssertNotEqual(session.status().connection, .failed("127.0.0.1 declined this Mac"))
+
+        // disconnect() still stops the retries.
+        session.disconnect()
+        let seen = forger.connections
+        waitUntil(timeout: 2.5) { false }
+        XCTAssertEqual(forger.connections, seen)
+        XCTAssertEqual(session.status().connection, .idle)
     }
 
     func testWakeFromSleepRestartsClockSync() throws {
@@ -236,7 +521,7 @@ final class SpeakerSessionTests: XCTestCase {
         try output.start()
         defer { output.stop() }
 
-        let session = SpeakerSession(output: output, deviceName: "Test Speaker", deviceID: "test-speaker-wake")
+        let session = SpeakerSession(output: output, deviceName: "Test Speaker")
         let slept = SleepCounter()
         session.sleepTotalNs = { slept.value }
         session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
@@ -289,7 +574,7 @@ final class SpeakerSessionTests: XCTestCase {
         try output.start()
         defer { output.stop() }
 
-        let session = SpeakerSession(output: output, deviceName: "Test Speaker", deviceID: "test-speaker-e2e")
+        let session = SpeakerSession(output: output, deviceName: "Test Speaker")
         var mainCallbacks = 0
         var offMainCallbacks = 0
         session.onStatus = { _ in
@@ -316,7 +601,9 @@ final class SpeakerSessionTests: XCTestCase {
 
         // The Host receives our StatusMsg (sent every 1 s).
         XCTAssertTrue(waitUntil(timeout: 3) {
-            host.speakers.contains { ($0.id == "test-speaker-e2e" || $0.name == "Test Speaker") && $0.status?.clockSynced == true }
+            host.speakers.contains {
+                $0.fingerprint == session.identity.fingerprint && $0.name == "Test Speaker" && $0.status?.clockSynced == true
+            }
         }, "Host never received a status: \(host.speakers)")
 
         XCTAssertGreaterThan(mainCallbacks, 0)
@@ -337,7 +624,7 @@ final class SpeakerSessionTests: XCTestCase {
         try output.start()
         defer { output.stop() }
 
-        let session = SpeakerSession(output: output, deviceName: "Test Speaker", deviceID: "test-speaker-retry")
+        let session = SpeakerSession(output: output, deviceName: "Test Speaker")
         session.connect(to: .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!))
         defer { session.disconnect() }
 
@@ -380,7 +667,7 @@ final class SpeakerSessionTests: XCTestCase {
         let timePort = try timeServer.start()
         addTeardownBlock { timeServer.stop() }
         let server = HostServer(ring: RingBuffer(), serviceName: "Approval Host", sessionID: "approval",
-                                timePort: timePort)
+                                timePort: timePort, identity: .generate())
         server.advertisesService = false
         server.requiresApproval = true
         try server.start(port: 0)
@@ -474,6 +761,149 @@ private final class ToneSource: HostSource {
                 phase = (phase + 2 * Double.pi * 440 / rate).truncatingRemainder(dividingBy: 2 * Double.pi)
             }
             _ = buffer.withUnsafeBufferPointer { engine.append(interleaved: $0.baseAddress!, frames: frames) }
+        }
+    }
+}
+
+/// Answers every TCP connection with `bye` (raw bytes) and counts the connections.
+private final class RefusingListener {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.refusing-listener")
+    private var accepted: [NWConnection] = []
+
+    init(bye: Data) throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            self.accepted.append(connection)
+            connection.start(queue: self.queue)
+            connection.send(content: bye, completion: .contentProcessed { _ in })
+        }
+        listener.start(queue: queue)
+    }
+
+    var port: UInt16? { queue.sync { listener.port.map(\.rawValue).flatMap { $0 == 0 ? nil : $0 } } }
+    var connections: Int { queue.sync { accepted.count } }
+
+    func cancel() {
+        queue.sync {
+            accepted.forEach { $0.cancel() }
+            listener.cancel()
+        }
+    }
+}
+
+/// A Host (or a relay posing as one) that starts the pairing exchange on every connection and
+/// lets `afterNonce` script what follows the Speaker's nonce: (index of that nonce, 0-based; the
+/// connection). It echoes pings and counts hellos and nonces.
+private final class PairingHost {
+    final class Link {
+        fileprivate let channel: SecureChannel
+        fileprivate let connection: NWConnection
+        fileprivate let queue: DispatchQueue
+        /// What this connection's `pairCommit` committed to.
+        fileprivate let hostNonce = PairingCode.makeNonce()
+
+        fileprivate init(channel: SecureChannel, connection: NWConnection, queue: DispatchQueue) {
+            self.channel = channel
+            self.connection = connection
+            self.queue = queue
+        }
+
+        /// Sealed on the host's queue; without a delay, in the order of the calls.
+        func send(_ message: WireMessage, after delay: TimeInterval = 0) {
+            send(body: WireCodec.encodeBody(message), after: delay)
+        }
+
+        /// A hand-built body (type byte + payload), sealed like any message: lets a test send what
+        /// WireMessage can't express.
+        func send(body: Data, after delay: TimeInterval = 0) {
+            let work = { [self] in
+                guard let record = try? channel.seal(body: body) else { return }
+                connection.send(content: record, completion: .contentProcessed { _ in })
+            }
+            if delay > 0 {
+                queue.asyncAfter(deadline: .now() + delay, execute: work)
+            } else {
+                queue.async(execute: work)
+            }
+        }
+
+        /// Opens the commitment and holds the Speaker for approval, as a real Host would: the
+        /// Speaker then shows a code and waits.
+        func revealAndHold() {
+            send(.pairReveal(hostNonce))
+            send(.pending("Waiting"))
+        }
+
+        func close(after delay: TimeInterval = 0) {
+            queue.asyncAfter(deadline: .now() + delay) { [connection] in connection.cancel() }
+        }
+    }
+
+    private let identity = IdentityKey.generate()
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.pairing-host")
+    private let afterNonce: (Int, Link) -> Void
+    private var links: [Link] = []
+    private var helloCount = 0
+    private var nonceCount = 0
+
+    init(afterNonce: @escaping (Int, Link) -> Void) throws {
+        self.afterNonce = afterNonce
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] connection in
+            guard let self else { return }
+            let link = Link(channel: SecureChannel(role: .responder, identity: self.identity), connection: connection,
+                            queue: self.queue)
+            self.links.append(link)
+            connection.start(queue: self.queue)
+            self.receive(on: link)
+        }
+        listener.start(queue: queue)
+    }
+
+    var port: UInt16? { queue.sync { listener.port.map(\.rawValue).flatMap { $0 == 0 ? nil : $0 } } }
+    var hellos: Int { queue.sync { helloCount } }
+    var nonces: Int { queue.sync { nonceCount } }
+
+    func cancel() {
+        queue.sync {
+            links.forEach { $0.connection.cancel() }
+            listener.cancel()
+        }
+    }
+
+    private func receive(on link: Link) {
+        link.connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                guard let events = try? link.channel.receive(data) else {
+                    link.connection.cancel()
+                    return
+                }
+                for event in events {
+                    switch event {
+                    case .send(let bytes):
+                        link.connection.send(content: bytes, completion: .contentProcessed { _ in })
+                    case .message(.hello):
+                        self.helloCount += 1
+                        guard let handshakeHash = link.channel.handshakeHash else { return }
+                        link.send(.pairCommit(PairingCode.commitment(handshakeHash: handshakeHash,
+                                                                     hostNonce: link.hostNonce)))
+                    case .message(.pairNonce):
+                        self.nonceCount += 1
+                        self.afterNonce(self.nonceCount - 1, link)
+                    case .message(.ping(let ns)):
+                        link.send(.ping(ns))
+                    case .message, .established, .plaintextBye, .legacyHello:
+                        break
+                    }
+                }
+            }
+            if !isComplete && error == nil {
+                self.receive(on: link)
+            }
         }
     }
 }

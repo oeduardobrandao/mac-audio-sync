@@ -16,6 +16,16 @@ public struct SpeakerStatus: Equatable, Sendable {
     public var nowPlaying: NowPlayingDisplay?
     /// Connected, but the Host has not accepted this Mac yet (`.pending` received).
     public var awaitingApproval: Bool = false
+    /// While `awaitingApproval`: the six-digit pairing code ("123 456"). The Host's user sees the
+    /// same code next to this Mac's name; nil otherwise.
+    public var pairingCode: String?
+    /// KeyFingerprint of the Host's key, proven by the handshake of the current connection (nil
+    /// before it completes and while disconnected).
+    public var hostFingerprint: String?
+    /// The session gave up by itself and won't retry until the next connect(): `connection` is
+    /// .failed with the reason (the Host's user declined this Mac, pairing was interrupted too
+    /// often, or nobody accepted it in time).
+    public var stoppedRetrying: Bool = false
 
     public init(connection: SpeakerClientState = .idle, hostName: String? = nil, clockSynced: Bool = false,
                 clockOffsetMs: Double? = nil, clockRttMs: Double? = nil, clockJitterMs: Double? = nil,
@@ -30,11 +40,25 @@ public struct SpeakerStatus: Equatable, Sendable {
 /// Speaker role: connects to a Host, syncs the clock, receives the stream and plays it.
 ///
 /// Behaviour (serial queue):
-///  - connect(): SpeakerClient(hello) → on `welcome`: fresh RingBuffer attached to output,
+///  - connect(): SpeakerClient(hello, identity) → on `welcome`: fresh RingBuffer attached to output,
 ///    TimeSyncClient(host: client.remoteHost, port: welcome.timePort) started.
-///  - `pending` (the Host holds this Mac for approval): status.awaitingApproval until `welcome`; the
-///    handshake watchdog doesn't fire meanwhile (the client's ping watchdog still catches a dead link).
-///    `bye("not accepted")`: stop retrying, connection = .failed("<host> declined this Mac").
+///  - status.hostFingerprint: the Host key the client's handshake authenticated (for display).
+///  - `pending` (the Host holds this Mac for approval): status.awaitingApproval until `welcome`,
+///    with status.pairingCode — the code the client worked out in the pairing exchange just before,
+///    which the Host's user compares with the one shown next to this Mac's name. The handshake
+///    watchdog doesn't fire meanwhile (the client's ping watchdog still catches a dead link).
+///  - `bye("not accepted")` — only ever a sealed one, i.e. from the Host this Mac completed the
+///    handshake with: stop retrying, connection = .failed("<host> declined this Mac"). A plaintext
+///    `bye` before the handshake (an older or full Host, or anyone on the LAN: it is unauthenticated)
+///    reaches us as the client failing with "refused by host…" and is retried like any other loss.
+///  - Pairing bound, per connect() (what the user clicked), not per connection: automatic retries
+///    don't reset it. At most `pairingAttemptsPerConnect` pairing exchanges are answered — each new
+///    code is another 10^-6 chance, per code on the Host's list, for a relay in the middle — and
+///    the one after that stops the session (.failed("Pairing with <host> was interrupted too
+///    often…")) before any nonce of ours goes out. And once a `pending` has arrived, approval is
+///    waited for at most `approvalTimeout` (a `welcome` or the next connect() restarts that clock,
+///    reconnects don't): then bye, .failed("<host> didn't accept this Mac within 10 minutes…").
+///    Neither reads as a decline (AppModel.isDeclined); status.stoppedRetrying is set for all three.
 ///  - timeline / clock updates → output.publish(segments, clock: estimate) once the clock is
 ///    converged; until then publish [] (silence).
 ///  - Sleep: the local clock (mach_absolute_time) stops while the Mac sleeps, so the estimate is
@@ -44,7 +68,8 @@ public struct SpeakerStatus: Equatable, Sendable {
 ///  - audio chunks → ring.write. Every 1 s send `status` to the Host.
 ///  - Connection loss: stop clock client, publish [] and detach the ring ~50 ms later (the renderer
 ///    fades out a vanished segment while its frames are still in the ring), keep retrying every 2 s
-///    until disconnect().
+///    until disconnect() (or until one of the bounds above stops it). The reason shown is cleaned
+///    and cut to `maxReasonCharacters` (WireText): part of it can come from the network.
 ///  - onStatus on the main queue at ~4 Hz while connected (and on every state change).
 ///
 /// Threading: all state lives on a private serial queue. `connect(to:)` is asynchronous;
@@ -52,10 +77,13 @@ public struct SpeakerStatus: Equatable, Sendable {
 /// (the caller may hand the same OutputEngine to a HostEngine right after). It publishes silence
 /// and waits ~50 ms for the fade-out before detaching.
 public final class SpeakerSession {
-    public init(output: OutputEngine, deviceName: String = DeviceIdentity.name, deviceID: String = DeviceIdentity.id) {
+    /// `identity`: this Mac's key for the handshake; the Host approves Speakers by its fingerprint
+    /// (the app passes its stored key; the default lasts for this session only).
+    public init(output: OutputEngine, deviceName: String = DeviceIdentity.name,
+                identity: IdentityKey = IdentityKey.generate()) {
         self.output = output
         self.deviceName = deviceName
-        self.deviceID = deviceID
+        self.identity = identity
         queue.setSpecific(key: queueKey, value: ())
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: nil
@@ -82,7 +110,7 @@ public final class SpeakerSession {
 
     public let output: OutputEngine
     public let deviceName: String
-    public let deviceID: String
+    public let identity: IdentityKey
 
     public var onStatus: ((SpeakerStatus) -> Void)?
 
@@ -91,6 +119,9 @@ public final class SpeakerSession {
             guard let self else { return }
             self.wantsConnection = true
             self.endpoint = endpoint
+            // A fresh start, from the user: the pairing bounds count from here.
+            self.pairingExchanges = 0
+            self.awaitingSinceNs = nil
             self.cancelRetry()
             self.dropClient(sendBye: true)
             self.teardownSession()
@@ -103,6 +134,7 @@ public final class SpeakerSession {
         performSync {
             wantsConnection = false
             endpoint = nil
+            awaitingSinceNs = nil
             cancelRetry()
             dropClient(sendBye: true)
             teardownSession()
@@ -126,6 +158,12 @@ public final class SpeakerSession {
     /// restarted. Covers a connection that stays in "waiting" (e.g. refused) without ever
     /// reporting `.failed`.
     var handshakeTimeoutNs: Int64 = 10_000_000_000
+    /// Pairing exchanges answered per connect() (see the class comment).
+    var pairingAttemptsPerConnect = 3
+    /// Seconds to wait for the Host's user, from the first `pending` after connect() or `welcome`.
+    var approvalTimeout: TimeInterval = 600
+    /// Delay before reconnecting after a lost or failed connection.
+    var retryDelay: TimeInterval = 2
     /// Total time the Mac has slept since boot (injectable so tests can simulate a sleep).
     var sleepTotalNs: () -> Int64 = SpeakerSession.systemSleepTotalNs
 
@@ -152,6 +190,13 @@ public final class SpeakerSession {
     private var clientStartedNs: Int64 = 0
     private var connection: SpeakerClientState = .idle
     private var awaitingApproval = false
+    /// From the current client's pairing exchange; shown only while awaitingApproval.
+    private var pairingCode: String?
+    /// Pairing exchanges answered since connect() (retries don't reset it, `welcome` doesn't either).
+    private var pairingExchanges = 0
+    /// Local ns of the first `pending` since connect() or the last `welcome`; nil when not waiting.
+    /// Kept across reconnects, so dropping a held connection doesn't buy more time.
+    private var awaitingSinceNs: Int64?
     private var retryItem: DispatchWorkItem?
 
     private var hostName: String?
@@ -178,13 +223,14 @@ public final class SpeakerSession {
     private let snapshotLock = NSLock()
     private var snapshot = SpeakerStatus()
 
-    private static let retryDelay: DispatchTimeInterval = .seconds(2)
     private static let statusInterval: DispatchTimeInterval = .milliseconds(250)
     /// Ticks between StatusMsg sends (4 × 250 ms = 1 s).
     private static let hostStatusEveryTicks = 4
     /// Silence → detach delay: comfortably longer than the renderer's 10 ms segment-end fade plus
     /// one device buffer.
     private static let fadeOutNs: Int64 = 50_000_000
+    /// A failure reason (a Host's `bye` text included) is shown cut to this many characters.
+    static let maxReasonCharacters = 200
     /// Growth of the sleep counter that counts as "the Mac slept".
     static let sleepDetectThresholdNs: Int64 = 100_000_000
     /// A converged estimate moving by more than this (or 20 × its jitter) restarts clock sync.
@@ -201,8 +247,8 @@ public final class SpeakerSession {
 
     private func startClient() {
         guard wantsConnection, client == nil, let endpoint else { return }
-        let hello = HelloMsg(deviceName: deviceName, deviceID: deviceID, appVersion: AppConstants.appVersion)
-        let client = SpeakerClient(queue: queue, hello: hello)
+        let hello = HelloMsg(deviceName: deviceName, appVersion: AppConstants.appVersion)
+        let client = SpeakerClient(queue: queue, hello: hello, identity: identity)
         // Callbacks from a client we already dropped can still be queued; ignore them.
         client.onState = { [weak self, weak client] state in
             guard let self, let client, client === self.client else { return }
@@ -212,9 +258,19 @@ public final class SpeakerSession {
             guard let self, let client, client === self.client else { return }
             self.received(message, from: client)
         }
+        // Always just before the `pending` that publishes it.
+        client.onPairingCode = { [weak self, weak client] code in
+            guard let self, let client, client === self.client else { return }
+            self.pairingCode = code
+        }
+        client.shouldAnswerPairing = { [weak self, weak client] in
+            guard let self, let client, client === self.client else { return false }
+            return self.mayAnswerPairing()
+        }
         self.client = client
         clientStartedNs = HostClock.nowNs()
         awaitingApproval = false
+        pairingCode = nil
         connection = .connecting
         publishStatus()
         client.connect(to: endpoint)
@@ -259,17 +315,22 @@ public final class SpeakerSession {
         case .nowPlaying(let message):
             nowPlaying = message
         case .bye(let reason):
+            // SpeakerClient delivers only sealed byes: this one comes from the Host we shook hands
+            // with. (A plaintext refusal arrives as a client failure and is retried.)
             if reason == HostServer.notAcceptedReason {
                 declined()
             } else {
-                // The Host may be restarting, so keep retrying like any other loss.
-                connectionLost(reason.isEmpty ? "Host ended the session" : "Host ended the session: \(reason)")
+                // The Host may be restarting, so keep retrying like any other loss. Its text is
+                // shown, so it is cleaned like any other text from the network.
+                let text = WireText.displayText(reason, maxCharacters: Self.maxReasonCharacters)
+                connectionLost(text.isEmpty ? "Host ended the session" : "Host ended the session: \(text)")
             }
         case .pending:
             guard ring == nil, !awaitingApproval else { return }
             awaitingApproval = true
+            if awaitingSinceNs == nil { awaitingSinceNs = HostClock.nowNs() }
             publishStatus()
-        case .hello, .status, .ping:
+        case .hello, .status, .ping, .pairCommit, .pairNonce, .pairReveal:
             break
         }
     }
@@ -285,6 +346,9 @@ public final class SpeakerSession {
         }
         hostName = welcome.hostName
         awaitingApproval = false
+        pairingCode = nil
+        // Admitted: should this Mac ever have to wait again, that wait gets its own clock.
+        awaitingSinceNs = nil
 
         let ring = RingBuffer()
         self.ring = ring
@@ -301,18 +365,40 @@ public final class SpeakerSession {
 
     /// The Host's user refused this Mac: give up instead of knocking every 2 s.
     private func declined() {
-        let reason = "\(Self.hostLabel(for: endpoint)) declined this Mac"
+        stopRetrying(Self.declinedReason(host: Self.hostLabel(for: endpoint)), sendBye: false)
+    }
+
+    /// Asked by the client when a `pairCommit` arrives, before it makes or sends a nonce. Past the
+    /// bound the session stops here, so the refused exchange gives nobody a code to try.
+    private func mayAnswerPairing() -> Bool {
+        guard pairingExchanges < pairingAttemptsPerConnect else {
+            // Disconnects the client from inside its callback, which it allows.
+            stopRetrying(Self.pairingInterruptedReason(host: Self.hostLabel(for: endpoint)), sendBye: false)
+            return false
+        }
+        pairingExchanges += 1
+        return true
+    }
+
+    /// Gives up until the next connect(): no more retries, connection = .failed(reason), which
+    /// status.stoppedRetrying marks as final.
+    private func stopRetrying(_ reason: String, sendBye: Bool) {
         wantsConnection = false
         endpoint = nil
+        awaitingSinceNs = nil
         cancelRetry()
-        dropClient(sendBye: false)
+        dropClient(sendBye: sendBye)
         teardownSession()
         stopStatusTimer()
         connection = .failed(reason)
         publishStatus()
     }
 
+    /// Every failure the UI and the CLI show as "Connection lost: <reason>" passes through here,
+    /// and some of its text can come from the network (a Host's `bye`, a decoding error), so it is
+    /// cleaned and cut like any other text from the other Mac.
     private func connectionLost(_ reason: String) {
+        let reason = WireText.displayText(reason, maxCharacters: Self.maxReasonCharacters)
         dropClient(sendBye: false)
         teardownSession()
         connection = .failed(reason)
@@ -329,7 +415,7 @@ public final class SpeakerSession {
             self.startClient()
         }
         retryItem = item
-        queue.asyncAfter(deadline: .now() + Self.retryDelay, execute: item)
+        queue.asyncAfter(deadline: .now() + retryDelay, execute: item)
     }
 
     private func cancelRetry() {
@@ -351,6 +437,7 @@ public final class SpeakerSession {
         nowPlaying = nil
         hostName = nil
         awaitingApproval = false
+        pairingCode = nil
         if ring != nil {
             output.publish(segments: [], clock: nil)
             silencedAtNs = HostClock.nowNs()
@@ -473,6 +560,12 @@ public final class SpeakerSession {
     }
 
     private func statusTick() {
+        // Also between reconnects: the clock runs from the first `pending`, whatever happened since.
+        if let since = awaitingSinceNs, Double(HostClock.nowNs() - since) >= approvalTimeout * 1e9 {
+            stopRetrying(Self.notAcceptedInTimeReason(host: Self.hostLabel(for: endpoint), timeout: approvalTimeout),
+                         sendBye: true)
+            return
+        }
         // While held for approval the link is alive (the Host echoes our pings), so wait.
         if client != nil, ring == nil, !awaitingApproval, HostClock.nowNs() - clientStartedNs > handshakeTimeoutNs {
             connectionLost("Timed out waiting for the Host")
@@ -496,7 +589,10 @@ public final class SpeakerSession {
         let status = Self.makeStatus(connection: connection, hostName: hostName, converged: converged,
                                      estimate: estimate, render: lastRender, writtenEnd: ring?.writtenEnd,
                                      segments: latestSegments, nowPlaying: nowPlaying,
-                                     nowLocalNs: HostClock.nowNs(), awaitingApproval: awaitingApproval)
+                                     nowLocalNs: HostClock.nowNs(), awaitingApproval: awaitingApproval,
+                                     pairingCode: pairingCode, hostFingerprint: client?.hostFingerprint,
+                                     // Only stopRetrying() leaves anything but .idle behind it.
+                                     stoppedRetrying: !wantsConnection && connection != .idle)
         snapshotLock.lock()
         snapshot = status
         snapshotLock.unlock()
@@ -520,9 +616,14 @@ public final class SpeakerSession {
     static func makeStatus(connection: SpeakerClientState, hostName: String?, converged: Bool,
                            estimate: ClockEstimate?, render: RenderStats, writtenEnd: Int64?,
                            segments: [SegmentInfo], nowPlaying: NowPlayingMsg?, nowLocalNs: Int64,
-                           awaitingApproval: Bool = false) -> SpeakerStatus {
+                           awaitingApproval: Bool = false, pairingCode: String? = nil,
+                           hostFingerprint: String? = nil, stoppedRetrying: Bool = false) -> SpeakerStatus {
         var status = SpeakerStatus(connection: connection, hostName: hostName, clockSynced: converged, render: render)
         status.awaitingApproval = awaitingApproval
+        status.stoppedRetrying = stoppedRetrying
+        // The code means something only while the Host is holding this Mac.
+        status.pairingCode = awaitingApproval ? pairingCode : nil
+        status.hostFingerprint = hostFingerprint
         if let estimate {
             // Current offset, including the skew term accumulated since the fit's reference time.
             let offsetNs = estimate.offsetNs + estimate.skew * Double(nowLocalNs - estimate.refLocalNs)
@@ -575,10 +676,34 @@ public final class SpeakerSession {
         return delta > threshold
     }
 
-    /// "Studio" for a Bonjour service, the address for a manual endpoint.
+    /// The failure reason after the Host's user declined this Mac ("Studio declined this Mac").
+    /// The host label comes from the endpoint this Mac dialled, never from the wire.
+    static func declinedReason(host: String) -> String {
+        host + declinedSuffix
+    }
+
+    /// See AppModel.isDeclined.
+    static let declinedSuffix = " declined this Mac"
+
+    /// The failure reason when more than `pairingAttemptsPerConnect` exchanges were needed.
+    static func pairingInterruptedReason(host: String) -> String {
+        "Pairing with \(host) was interrupted too often. Click Connect to try again."
+    }
+
+    /// The failure reason when nobody accepted this Mac within `timeout` seconds.
+    static func notAcceptedInTimeReason(host: String, timeout: TimeInterval) -> String {
+        let seconds = Int(timeout.rounded())
+        let span = seconds >= 60 && seconds % 60 == 0
+            ? (seconds == 60 ? "1 minute" : "\(seconds / 60) minutes")
+            : (seconds == 1 ? "1 second" : "\(seconds) seconds")
+        return "\(host) didn't accept this Mac within \(span). Click Connect to try again."
+    }
+
+    /// "Studio" for a Bonjour service, the address for a manual endpoint. A service name is
+    /// whatever someone on the LAN advertised, so it is cleaned like any other name from the network.
     static func hostLabel(for endpoint: NWEndpoint?) -> String {
         switch endpoint {
-        case .service(let name, _, _, _)?: return name
+        case .service(let name, _, _, _)?: return WireText.displayName(name)
         case .hostPort(let host, _)?: return SpeakerClient.describe(host)
         default: return "The Host"
         }

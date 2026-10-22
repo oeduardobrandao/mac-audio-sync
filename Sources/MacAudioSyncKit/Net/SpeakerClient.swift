@@ -12,7 +12,8 @@ public struct DiscoveredHost: Identifiable, Hashable, Sendable {
     }
 }
 
-/// Bonjour browser for Hosts (`bonjourServiceType`). onChange fires on the main queue.
+/// Bonjour browser for Hosts (`bonjourServiceType`). onChange fires on the main queue, with each
+/// service's name cleaned for display (see hosts(from:)).
 public final class HostBrowser {
     public init() {}
 
@@ -76,23 +77,32 @@ public final class HostBrowser {
     }
 
     private func publish(_ results: Set<NWBrowser.Result>) {
+        let hosts = Self.hosts(from: results.map(\.endpoint))
+        DispatchQueue.main.async { [weak self] in
+            self?.onChange?(hosts)
+        }
+    }
+
+    /// One entry per service, sorted by name. Anyone on the LAN can advertise a service under any
+    /// name, so `name` is cleaned (WireText.displayName) before it is shown — next to the pairing
+    /// code, too, while this Mac waits for approval; `id` and `endpoint` keep the raw name, which
+    /// is what dialling and telling services apart need.
+    static func hosts(from endpoints: [NWEndpoint]) -> [DiscoveredHost] {
         var seen = Set<String>()
         var hosts: [DiscoveredHost] = []
-        for result in results {
-            guard case .service(let name, let type, let domain, _) = result.endpoint else { continue }
+        for endpoint in endpoints {
+            guard case .service(let name, let type, let domain, _) = endpoint else { continue }
             // One service can show up once per interface; list it once.
             let id = "\(name).\(type).\(domain)"
             if seen.insert(id).inserted {
-                hosts.append(DiscoveredHost(id: id, name: name, endpoint: result.endpoint))
+                hosts.append(DiscoveredHost(id: id, name: WireText.displayName(name), endpoint: endpoint))
             }
         }
         hosts.sort {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.onChange?(hosts)
-        }
+        return hosts
     }
 }
 
@@ -105,15 +115,29 @@ public enum SpeakerClientState: Equatable, Sendable {
 
 /// One TCP connection to a Host. All callbacks are delivered on `queue`.
 ///
-/// Behaviour: TCP_NODELAY + keepalive; on ready sends `hello`; de-frames with WireFramer; any
-/// protocol error → disconnect with .failed. `remoteHost` is the resolved peer address from
+/// Behaviour: TCP_NODELAY + keepalive; on ready starts a SecureChannel handshake (Noise XX, this
+/// Mac as initiator with `identity`). Once it completes, `hostFingerprint` is set and `hello` goes
+/// out as the first record; everything sent afterwards (pings, status, pairNonce, bye) is sealed,
+/// and nothing is sent before. Any protocol, handshake or decryption error → disconnect with
+/// .failed("protocol error: …"). A plaintext `bye` before the handshake completes (an older or
+/// full Host — or anyone on the LAN, it is unauthenticated) → .failed("refused by host: …") with
+/// the text sanitised so it never reads as the Host's user declining this Mac, and it is not
+/// delivered to onMessage. `remoteHost` is the resolved peer address from
 /// `connection.currentPath?.remoteEndpoint` (needed for UDP clock sync). Sends a ping every 2 s;
-/// no bytes for 6 s → .failed("timeout"). Before `welcome` only `pending`, `bye` and ping echoes are
-/// accepted (a Host holding this Mac for approval sends nothing else).
+/// no bytes for 6 s → .failed("timeout").
+///
+/// Pairing (see PairingCode) is handled here and never reaches onMessage: one `pairCommit`
+/// before `welcome` is answered with a fresh `pairNonce` (if `shouldAnswerPairing` allows it;
+/// otherwise .failed(pairingLimitReason) and nothing is sent); the `pairReveal` that follows must
+/// match the commitment (else .failed("pairing failed: …")), and then onPairingCode reports the
+/// code before the `pending` that comes next is delivered. Before `welcome` only the pairing messages,
+/// `pending` (after the code), `bye` and ping echoes are accepted (a Host holding this Mac for
+/// approval sends nothing else). `welcome.hostName` is passed on cleaned (WireText.displayName).
 public final class SpeakerClient {
-    public init(queue: DispatchQueue, hello: HelloMsg) {
+    public init(queue: DispatchQueue, hello: HelloMsg, identity: IdentityKey) {
         self.queue = queue
         self.hello = hello
+        self.identity = identity
         queue.setSpecific(key: Self.queueKey, value: ObjectIdentifier(queue))
     }
 
@@ -128,6 +152,18 @@ public final class SpeakerClient {
 
     public var onState: ((SpeakerClientState) -> Void)?
     public var onMessage: ((WireMessage) -> Void)?
+    /// The six-digit pairing code ("123 456") while the Host holds this Mac for approval; the
+    /// Host's user sees the same code next to this Mac's name. Called on `queue`, before the
+    /// `.pending` that follows it reaches onMessage.
+    public var onPairingCode: ((String) -> Void)?
+    /// Asked on `queue` when a valid `pairCommit` arrives, before a nonce is generated or sent.
+    /// false → the client sends nothing and fails with `pairingLimitReason`; nil allows every
+    /// exchange. Lets the owner cap how many codes one user-initiated connect can produce.
+    public var shouldAnswerPairing: (() -> Bool)?
+    /// The failure reason when `shouldAnswerPairing` refuses an exchange.
+    public static let pairingLimitReason = "pairing limit reached"
+    /// The failure reason when the Host is a v1 build, which can't read the handshake.
+    public static let olderHostReason = "the Host runs an older version of Mac Audio Sync: update it to 2.0"
 
     /// Resolved peer address once connected.
     public var remoteHost: NWEndpoint.Host? {
@@ -135,14 +171,28 @@ public final class SpeakerClient {
         return lockedRemoteHost
     }
 
+    /// KeyFingerprint of the Host's key, proven by the handshake; set once it completes (nil
+    /// before, and from the next connect() on). Thread-safe.
+    public var hostFingerprint: String? {
+        lock.lock(); defer { lock.unlock() }
+        return lockedHostFingerprint
+    }
+
+    /// Tests: every chunk read from the socket, before decryption. Called on `queue`.
+    var onRawBytes: ((Data) -> Void)?
+
     // MARK: State — confined to `queue` unless noted
 
     /// One shared key (value = the queue's identity), so creating many clients on one queue
     /// doesn't pile up queue-specific entries.
     private static let queueKey = DispatchSpecificKey<ObjectIdentifier>()
 
+    /// This Mac's static key for the handshake (immutable).
+    private let identity: IdentityKey
     private var connection: NWConnection?
-    private var framer = WireFramer()
+    /// The current connection's handshake and record state (a new one per connection).
+    private var channel: SecureChannel?
+    private var pairing = PairingStage.none
     private var state: SpeakerClientState = .idle
     /// Bumped whenever the current connection is torn down; stale callbacks compare against it.
     private var generation: UInt64 = 0
@@ -152,8 +202,18 @@ public final class SpeakerClient {
     private var watchdog: DispatchSourceTimer?
     private var pingTimer: DispatchSourceTimer?
 
+    /// Where the current connection is in the pairing exchange (see PairingCode).
+    private enum PairingStage {
+        case none
+        /// `pairCommit` received and our `pairNonce` sent; the Host's `pairReveal` is due.
+        case committed(commitment: Data, speakerNonce: Data)
+        /// The reveal matched: the code has been reported.
+        case revealed
+    }
+
     private let lock = NSLock()
     private var lockedRemoteHost: NWEndpoint.Host?
+    private var lockedHostFingerprint: String?
 
     // Tunables (internal so tests can shrink them; set before connect()).
     var connectTimeout: TimeInterval = 10
@@ -175,9 +235,11 @@ public final class SpeakerClient {
         }
     }
 
+    /// Sealed and sent once the handshake is done; dropped before that (like anything sent before
+    /// the connection is ready).
     public func send(_ message: WireMessage) {
-        let data = WireCodec.encode(message)
-        perform { self.sendData(data) }
+        let body = WireCodec.encodeBody(message)
+        perform { self.sendRecord(body) }
     }
 
     /// "192.168.1.5", "192.168.1.5:52740", "[fe80::1%en0]:52740", "macbook.local" → endpoint
@@ -230,9 +292,11 @@ public final class SpeakerClient {
     private func connectOnQueue(_ endpoint: NWEndpoint) {
         tearDown()
         let gen = generation
-        framer = WireFramer()
+        channel = SecureChannel(role: .initiator, identity: identity)
+        pairing = .none
         receivedWelcome = false
         setRemoteHost(nil)
+        setHostFingerprint(nil)
 
         let connection = NWConnection(to: endpoint, using: Self.makeTCPParameters())
         self.connection = connection
@@ -253,8 +317,14 @@ public final class SpeakerClient {
         case .ready:
             isReady = true
             setRemoteHost(Self.resolvedHost(of: connection))
-            // hello goes out before anyone hears about .connected, so it is always the first message.
-            sendData(WireCodec.encode(.hello(hello)))
+            // The handshake starts before anyone hears about .connected; hello follows as the first
+            // record once it completes (nothing can be sealed before).
+            guard let channel else { return }
+            do {
+                sendData(try channel.start())
+            } catch {
+                return fail("protocol error: \(error)")
+            }
             armWatchdog(after: inactivityTimeout, generation: gen)
             startPing(generation: gen)
             receive(on: connection, generation: gen)
@@ -272,15 +342,18 @@ public final class SpeakerClient {
             guard let self, self.generation == gen else { return }
             if let data, !data.isEmpty {
                 self.armWatchdog(after: inactivityTimeout, generation: gen)
-                let messages: [WireMessage]
+                self.onRawBytes?(data)
+                guard self.generation == gen, let channel = self.channel else { return }
+                let events: [SecureChannel.Event]
                 do {
-                    messages = try self.framer.push(data)
+                    events = try channel.receive(data)
                 } catch {
                     self.fail("protocol error: \(error)")
                     return
                 }
-                for message in messages {
-                    self.deliver(message)
+                // In order: the handshake's reply must go out before hello is sealed.
+                for event in events {
+                    self.handle(event)
                     guard self.generation == gen else { return }
                 }
             }
@@ -294,34 +367,115 @@ public final class SpeakerClient {
         }
     }
 
+    /// Acts on one channel event. May tear the connection down.
+    private func handle(_ event: SecureChannel.Event) {
+        switch event {
+        case .send(let data):
+            sendData(data)   // a handshake message
+        case .established:
+            setHostFingerprint(channel?.remoteFingerprint)
+            sendRecord(WireCodec.encodeBody(.hello(hello)))
+        case .message(let message):
+            deliver(message)
+        case .plaintextBye(let reason):
+            // Unauthenticated: no onMessage(.bye), so it can't count as the Host declining us.
+            fail(Self.refusal(reason))
+        case .legacyHello:
+            fail("protocol error: unexpected hello")   // only a responder sees one
+        }
+    }
+
     /// Validates and forwards one message from the Host. May tear the connection down.
     private func deliver(_ message: WireMessage) {
         switch message {
-        case .welcome(let welcome):
+        case .welcome(var welcome):
             guard !receivedWelcome else { return fail("protocol error: duplicate welcome") }
             guard welcome.proto == wireProtocolVersion else {
                 return fail("protocol mismatch: host speaks \(welcome.proto), this app \(wireProtocolVersion)")
             }
             receivedWelcome = true
-            onMessage?(message)
+            // Shown in the UI: one clean line, whatever the Host sent.
+            welcome.hostName = WireText.displayName(welcome.hostName)
+            onMessage?(.welcome(welcome))
         case .bye(let reason):
             let gen = generation
             onMessage?(message)
             guard generation == gen else { return }   // the callback already disconnected
             fail(reason.isEmpty ? "closed by host" : "closed by host: \(reason)")
         case .pending:
-            // Allowed before welcome: the Host holds us until its user accepts this Mac.
+            // Allowed before welcome: the Host holds us until its user accepts this Mac — always
+            // right after the pairing exchange, so the code is on screen first.
             guard !receivedWelcome else { return fail("protocol error: pending after welcome") }
+            guard case .revealed = pairing else { return fail("protocol error: pending before the pairing code") }
             onMessage?(message)
+        case .pairCommit(let commitment):
+            // Once per connection: the Host is committed to its nonce before it sees ours.
+            guard !receivedWelcome, case .none = pairing else {
+                return fail("protocol error: unexpected message type \(message.typeByte)")
+            }
+            // Asked before anything of ours is generated or sent: a refusal leaves the Host with
+            // no nonce, so this exchange gives nobody a code to try.
+            if let shouldAnswerPairing {
+                let gen = generation
+                let allowed = shouldAnswerPairing()
+                guard generation == gen else { return }   // the callback disconnected
+                guard allowed else { return fail(Self.pairingLimitReason) }
+            }
+            let speakerNonce = PairingCode.makeNonce()
+            pairing = .committed(commitment: commitment, speakerNonce: speakerNonce)
+            sendRecord(WireCodec.encodeBody(.pairNonce(speakerNonce)))
+        case .pairReveal(let hostNonce):
+            guard !receivedWelcome, case .committed(let commitment, let speakerNonce) = pairing,
+                  let handshakeHash = channel?.handshakeHash else {
+                return fail("protocol error: unexpected message type \(message.typeByte)")
+            }
+            guard PairingCode.verify(commitment: commitment, handshakeHash: handshakeHash, hostNonce: hostNonce) else {
+                return fail("pairing failed: the code from the Host did not verify")
+            }
+            pairing = .revealed
+            onPairingCode?(PairingCode.code(handshakeHash: handshakeHash, hostNonce: hostNonce,
+                                            speakerNonce: speakerNonce))
         case .ping:
             // The echo of our own ping; a Host holding us for approval echoes them before welcome.
             onMessage?(message)
-        case .hello, .status:
+        case .hello, .status, .pairNonce:
             fail("protocol error: unexpected message type \(message.typeByte)")
         case .timeline, .audio, .nowPlaying:
             guard receivedWelcome else { return fail("protocol error: expected welcome") }
             onMessage?(message)
         }
+    }
+
+    /// Seals an encoded message (WireCodec.encodeBody) and sends it. Before the handshake is done
+    /// there is nothing to seal with, and the message is dropped. A sealed record has used up a
+    /// nonce, so it always goes out, in sealing order (everything here runs on `queue`).
+    private func sendRecord(_ body: Data) {
+        guard isReady, connection != nil, let channel, channel.isEstablished else { return }
+        let record: Data
+        do {
+            record = try channel.seal(body: body)
+        } catch {
+            return fail("protocol error: \(error)")
+        }
+        sendData(record)
+    }
+
+    /// The failure reason for a plaintext `bye`. Anyone on the LAN can inject one before the
+    /// handshake completes, so its text is only a hint: printable ASCII, bounded, and dropped
+    /// entirely when it could read as the Host's user declining this Mac (AppModel.isDeclined
+    /// would then stop retrying). A v1 Host can't parse the handshake frame and answers
+    /// "protocol error: unknownType(64)": that one is reported as `olderHostReason`.
+    static func refusal(_ reason: String) -> String {
+        let printable = String(String.UnicodeScalarView(reason.unicodeScalars.filter { (0x20...0x7E).contains($0.value) }))
+        let text = String(printable.prefix(200)).trimmingCharacters(in: .whitespaces)
+        if text.contains("unknownType(\(SecureChannel.handshakeKind))") {
+            return olderHostReason
+        }
+        let lowered = text.lowercased()
+        guard !text.isEmpty, !lowered.contains(HostServer.notAcceptedReason), !lowered.contains("declined") else {
+            return "refused by host"
+        }
+        return "refused by host: \(text)"
     }
 
     private func sendData(_ data: Data) {
@@ -348,6 +502,7 @@ public final class SpeakerClient {
         pingTimer = nil
         connection?.cancel()
         connection = nil
+        channel = nil
     }
 
     private func setState(_ newState: SpeakerClientState) {
@@ -377,7 +532,7 @@ public final class SpeakerClient {
                        leeway: .milliseconds(100))
         timer.setEventHandler { [weak self] in
             guard let self, self.generation == gen else { return }
-            self.sendData(WireCodec.encode(.ping(HostClock.nowNs())))
+            self.sendRecord(WireCodec.encodeBody(.ping(HostClock.nowNs())))
         }
         pingTimer = timer
         timer.resume()
@@ -385,6 +540,10 @@ public final class SpeakerClient {
 
     private func setRemoteHost(_ host: NWEndpoint.Host?) {
         lock.lock(); lockedRemoteHost = host; lock.unlock()
+    }
+
+    private func setHostFingerprint(_ fingerprint: String?) {
+        lock.lock(); lockedHostFingerprint = fingerprint; lock.unlock()
     }
 
     /// Runs inline when already on `queue`, otherwise asynchronously on it (never blocks the caller).

@@ -70,7 +70,8 @@ public enum CommandLineMode {
       MacAudioSync --help
 
     MODES
-      --host                 Host a session and advertise it with Bonjour.
+      --host                 Host a session and advertise it with Bonjour. Every Speaker is admitted
+                             without asking (no pairing code); the stream is encrypted all the same.
         --click              Calibration click track (default source).
         --files F...         Play these files / folders as a playlist.
         --system-audio       Capture everything this Mac plays (macOS 14.2+).
@@ -82,6 +83,9 @@ public enum CommandLineMode {
                              Connect to a Host by address ("192.168.1.5", "mac.local:52740",
                              "[fe80::1%en0]:52740") or to the first Host Bonjour finds ("auto").
         --name NAME          Name shown on the Host (default: this Mac's name).
+                             A Host that asks before new Macs connect holds this one until its user
+                             clicks Allow: the pairing code to compare is printed here, and a
+                             line when it is no longer valid (only the latest code counts).
       --clock-server         Answer clock-sync requests on UDP port P (default \(defaultClockPort)).
       --clock-client <host[:port]>
                              Run clock sync against a clock server and print the estimate every
@@ -103,8 +107,13 @@ public enum CommandLineMode {
       --fake-offset-ms X     Test hook: offset this process' clock by X ms.
       --fake-skew-ppm Y      Test hook: make this process' clock run Y ppm fast.
 
+    --host and --speaker use a new key for every run (printed at start). So an app Host that asks
+    before new Macs connect asks again on every run of a command-line Speaker (compare the pairing
+    code each time), and every key it allowed stays in its Allowed Macs list until forgotten there.
+
     Headless modes print a status line every second and exit with status 0 when stopped, or 1
-    when they cannot do their job (e.g. --files without a playable file, a source that fails).
+    when they cannot do their job (e.g. --files without a playable file, a source that fails, a
+    Speaker that the Host declined or that stopped waiting for approval).
     """
 
     /// True when the arguments ask for a headless mode instead of the GUI.
@@ -363,6 +372,24 @@ public enum CommandLineMode {
         }
         return (playable, problems)
     }
+
+    /// What a headless Speaker prints when its pairing code changes (`previous` = the code it
+    /// printed last). A printed code stays in the terminal after this Mac stops showing it — the
+    /// connection went, or the session gave up — while the Host may still list it, so that moment
+    /// gets a line of its own; then the new code, if any. Nothing when the code went because the
+    /// Host accepted this Mac (its `welcome` set hostName).
+    static func pairingCodeLines(previous: String?, status: SpeakerStatus) -> [String] {
+        guard status.pairingCode != previous else { return [] }
+        var lines: [String] = []
+        if let previous, status.hostName == nil {
+            lines.append("pairing code \(previous) is no longer valid: don't allow it on the Host")
+        }
+        if let code = status.pairingCode {
+            lines.append("waiting for the Host to accept this Mac · pairing code \(code): allow it there only if it "
+                         + "shows the same code")
+        }
+        return lines
+    }
 }
 
 // MARK: - Headless runner
@@ -383,6 +410,8 @@ private final class HeadlessRunner {
     /// The file source has started playing at least once.
     private var filesPlayed = false
     private var lastConnection: SpeakerClientState?
+    private var lastHostFingerprint: String?
+    private var lastPairingCode: String?
     private var lastSpeakerIDs: Set<String> = []
 
     init(options: CLIOptions) {
@@ -444,8 +473,10 @@ private final class HeadlessRunner {
         }
 
         let output = makeOutput()
+        // A new key per run: command-line hosts are for scripts and measurements.
         let engine = HostEngine(serviceName: options.name ?? DeviceIdentity.name, output: output,
-                                tcpPort: options.port ?? AppConstants.tcpPort)
+                                tcpPort: options.port ?? AppConstants.tcpPort,
+                                identity: EphemeralIdentityStore().loadIdentity())
         engine.onError = { [weak self] message in self?.log("error: \(message)") }
         engine.onSpeakersChanged = { [weak self] speakers in self?.speakersChanged(speakers) }
         engine.playLocally = options.playLocally
@@ -455,6 +486,7 @@ private final class HeadlessRunner {
         try engine.start()
         log("hosting as \"\(engine.serviceName)\" (requested TCP port \(options.port ?? AppConstants.tcpPort))"
             + " · output: \(output.deviceName)" + (options.playLocally ? "" : " (muted: --no-local)"))
+        log("host key \(KeyFingerprint.short(engine.identityFingerprint)) (\(engine.identityFingerprint))")
         logListeningPort(attempt: 0)
 
         switch options.hostSource {
@@ -564,12 +596,13 @@ private final class HeadlessRunner {
     private func startSpeaker(target: String) throws {
         let output = makeOutput()
         try output.start()
-        // A per-process ID so several headless speakers on one Mac show up separately.
+        // A new key per run, so several headless speakers on one Mac show up separately.
         let session = SpeakerSession(output: output, deviceName: options.name ?? DeviceIdentity.name,
-                                     deviceID: "\(DeviceIdentity.id)-\(getpid())")
+                                     identity: EphemeralIdentityStore().loadIdentity())
         session.onStatus = { [weak self] status in self?.speakerStatusChanged(status) }
         self.session = session
         log("speaker \"\(session.deviceName)\" · output: \(output.deviceName)")
+        log("speaker key \(KeyFingerprint.short(session.identity.fingerprint)) (\(session.identity.fingerprint))")
 
         if target.lowercased() == "auto" {
             let browser = HostBrowser()
@@ -593,12 +626,24 @@ private final class HeadlessRunner {
     }
 
     private func speakerStatusChanged(_ status: SpeakerStatus) {
+        if status.hostFingerprint != lastHostFingerprint, let key = status.hostFingerprint {
+            log("host key \(KeyFingerprint.short(key)) (\(key))")
+        }
+        lastHostFingerprint = status.hostFingerprint
+        // Before the connection line: a code withdrawn by a give-up is printed ahead of fail().
+        for line in CommandLineMode.pairingCodeLines(previous: lastPairingCode, status: status) {
+            log(line)
+        }
+        lastPairingCode = status.pairingCode
         guard status.connection != lastConnection else { return }
         lastConnection = status.connection
         switch status.connection {
         case .idle: log("disconnected")
         case .connecting: log("connecting…")
         case .connected: log("connected to \(status.hostName ?? "host")")
+        case .failed(let why) where status.stoppedRetrying:
+            // Declined, or the session's pairing bounds ran out: nothing more will happen.
+            fail("connection failed: \(why)")
         case .failed(let why): log("connection failed: \(why) (retrying)")
         }
     }
@@ -667,7 +712,9 @@ private final class HeadlessRunner {
         case .connected: parts.append("connected to \(s.hostName ?? "host")")
         case .failed(let why): parts.append("failed: \(why)")
         }
-        if s.connection == .connected {
+        if s.awaitingApproval {
+            parts.append("waiting for approval" + (s.pairingCode.map { ", code \($0)" } ?? ""))
+        } else if s.connection == .connected {
             var clock = s.clockSynced ? "clock synced" : "clock syncing"
             if let off = s.clockOffsetMs { clock += " off \(Fmt.ms(off, signed: true, digits: 3))" }
             if let rtt = s.clockRttMs { clock += " rtt \(Fmt.ms(rtt))" }

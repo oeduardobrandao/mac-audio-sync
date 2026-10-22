@@ -1,10 +1,12 @@
 import Foundation
 
 // Wire protocol between Host and Speakers (TCP).
-// Frame: [UInt32 big-endian length of (type + payload)] [UInt8 type] [payload]
+// Message: [UInt32 big-endian length of (type + payload)] [UInt8 type] [payload]
 // Control payloads are JSON; audio payload is binary (see AudioChunk).
+// On the wire every message travels inside a SecureChannel record (Noise XX handshake first);
+// only a plaintext `bye` refusing a connection before the handshake is sent as is.
 
-public let wireProtocolVersion = 1
+public let wireProtocolVersion = 2
 public let bonjourServiceType = "_macaudiosync._tcp"
 /// Upper bound for one framed message (type + payload). Larger frames are a protocol error.
 public let wireMaxMessageBytes = 4 * 1024 * 1024
@@ -97,13 +99,14 @@ public struct TrackSpan: Codable, Equatable, Sendable {
     }
 }
 
+/// Speaker → Host, the first record on every connection. Carries nothing the Host trusts: a Speaker
+/// is identified by the key its handshake proves (SecureChannel.remoteFingerprint), never by hello.
 public struct HelloMsg: Codable, Equatable, Sendable {
     public var proto: Int
     public var deviceName: String
-    public var deviceID: String
     public var appVersion: String
-    public init(proto: Int = wireProtocolVersion, deviceName: String, deviceID: String, appVersion: String) {
-        self.proto = proto; self.deviceName = deviceName; self.deviceID = deviceID; self.appVersion = appVersion
+    public init(proto: Int = wireProtocolVersion, deviceName: String, appVersion: String) {
+        self.proto = proto; self.deviceName = deviceName; self.appVersion = appVersion
     }
 }
 
@@ -186,6 +189,12 @@ public enum WireMessage: Equatable, Sendable {
     case ping(Int64)
     /// Host → Speaker: connected but waiting for the Host user to accept this Mac (human-readable text).
     case pending(String)
+    /// Pairing (see PairingCode), each exactly 32 bytes. Host → Speaker: commitment to the Host nonce.
+    case pairCommit(Data)
+    /// Speaker → Host: the Speaker nonce.
+    case pairNonce(Data)
+    /// Host → Speaker: the Host nonce.
+    case pairReveal(Data)
 
     var typeByte: UInt8 {
         switch self {
@@ -198,6 +207,9 @@ public enum WireMessage: Equatable, Sendable {
         case .bye: return 7
         case .ping: return 8
         case .pending: return 9
+        case .pairCommit: return 10
+        case .pairNonce: return 11
+        case .pairReveal: return 12
         }
     }
 }
@@ -212,6 +224,86 @@ enum WireLimits {
     static let maxSegments = 64
     static let maxTracks = 256
     static let maxStringBytes = 1024
+    /// Display caps (WireText), in Characters: StatusMsg.outputDevice, TrackSpan title / artist.
+    static let maxDeviceCharacters = 128
+    static let maxTitleCharacters = 256
+}
+
+/// Cleans text a peer sent before it is stored, shown or logged: line breaks, tabs and other
+/// whitespace become single spaces; control, format (bidi overrides such as U+202E, zero-width
+/// characters), private-use, surrogate and unassigned scalars are dropped, and so are the other
+/// default-ignorable ones (Hangul fillers, the combining grapheme joiner) except variation
+/// selectors; a Character keeps at most `maxMarksPerCharacter` nonspacing or enclosing marks; the
+/// result is trimmed and cut to a number of Characters. So a name can't span lines, reorder the
+/// text around it, hide characters, look blank, or stack marks over the rows around it, and stays
+/// short enough for one row of UI.
+public enum WireText {
+    /// Enough for real text (Vietnamese, Hebrew points with cantillation, Devanagari conjuncts),
+    /// not for a stack that draws over the lines above and below.
+    static let maxMarksPerCharacter = 4
+
+    /// A device or Host name: at most `maxCharacters`, never empty ("Unnamed Mac").
+    public static func displayName(_ s: String, maxCharacters: Int = 64) -> String {
+        let text = displayText(s, maxCharacters: maxCharacters)
+        return text.isEmpty ? "Unnamed Mac" : text
+    }
+
+    /// Any other display string (output device, track title…): the same filtering, the caller's
+    /// cap, and empty stays empty.
+    public static func displayText(_ s: String, maxCharacters: Int) -> String {
+        var scalars = String.UnicodeScalarView()
+        var pendingSpace = false
+        for scalar in s.unicodeScalars {
+            // Newlines, tabs and U+2028/U+2029 are White_Space (and the first two also Cc), so this
+            // turns them into a space before the category filter could drop them.
+            if scalar.properties.isWhitespace {
+                pendingSpace = !scalars.isEmpty
+                continue
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .privateUse, .surrogate, .unassigned:
+                continue
+            default:
+                // Invisible by definition (U+3164 HANGUL FILLER is a letter, U+034F a mark), but
+                // variation selectors pick a glyph's form (U+FE0F: ☕ drawn as an emoji).
+                if scalar.properties.isDefaultIgnorableCodePoint && !scalar.properties.isVariationSelector {
+                    continue
+                }
+            }
+            if pendingSpace {
+                scalars.append(" ")
+                pendingSpace = false
+            }
+            scalars.append(scalar)
+        }
+        var text = String(scalars)
+        // Marks only stack within a Character, which the scalar loop can't see.
+        if text.unicodeScalars.contains(where: isStackingMark) {
+            var capped = String.UnicodeScalarView()
+            for character in text {
+                var marks = 0
+                for scalar in character.unicodeScalars {
+                    if isStackingMark(scalar) {
+                        marks += 1
+                        if marks > maxMarksPerCharacter { continue }
+                    }
+                    capped.append(scalar)
+                }
+            }
+            text = String(capped)
+        }
+        guard text.count > maxCharacters else { return text }
+        let cut = text.prefix(max(0, maxCharacters))
+        return String(cut.last == " " ? cut.dropLast() : cut)
+    }
+
+    /// Drawn on top of (or around) the character before it rather than beside it.
+    private static func isStackingMark(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .enclosingMark: return true
+        default: return false
+        }
+    }
 }
 
 extension TrackSpan {
@@ -244,6 +336,17 @@ public enum WireCodec {
 
     /// Encode a message including the length prefix.
     public static func encode(_ message: WireMessage) -> Data {
+        let body = encodeBody(message)
+        var out = Data(capacity: 4 + body.count)
+        var len = UInt32(body.count).bigEndian
+        out.append(Data(bytes: &len, count: 4))
+        out.append(body)
+        return out
+    }
+
+    /// Encode a message body: type byte + payload, without the length prefix (what a
+    /// SecureChannel record carries).
+    public static func encodeBody(_ message: WireMessage) -> Data {
         var payload = Data()
         switch message {
         case .hello(let m): payload = (try? encoder.encode(m)) ?? Data()
@@ -253,6 +356,7 @@ public enum WireCodec {
         case .status(let m): payload = (try? encoder.encode(m)) ?? Data()
         case .bye(let reason): payload = Data(reason.utf8)
         case .pending(let text): payload = Data(text.utf8)
+        case .pairCommit(let bytes), .pairNonce(let bytes), .pairReveal(let bytes): payload = bytes
         case .ping(let t):
             var le = t.littleEndian
             payload = Data(bytes: &le, count: 8)
@@ -264,12 +368,10 @@ public enum WireCodec {
             payload.append(Data(bytes: &count, count: 4))
             payload.append(chunk.samples)
         }
-        var out = Data(capacity: 5 + payload.count)
-        var len = UInt32(1 + payload.count).bigEndian
-        out.append(Data(bytes: &len, count: 4))
-        out.append(message.typeByte)
-        out.append(payload)
-        return out
+        var body = Data(capacity: 1 + payload.count)
+        body.append(message.typeByte)
+        body.append(payload)
+        return body
     }
 
     /// Decode one message body (type byte + payload, without the length prefix).
@@ -282,7 +384,7 @@ public enum WireCodec {
             switch type {
             case 1:
                 let msg = try decoder.decode(HelloMsg.self, from: payload)
-                guard [msg.deviceName, msg.deviceID, msg.appVersion].allSatisfy({ $0.utf8.count <= WireLimits.maxStringBytes }) else {
+                guard [msg.deviceName, msg.appVersion].allSatisfy({ $0.utf8.count <= WireLimits.maxStringBytes }) else {
                     throw WireError.malformed("hello too long")
                 }
                 return .hello(msg)
@@ -307,9 +409,16 @@ public enum WireCodec {
                 guard (0...WireLimits.maxFrame).contains(start) else { throw WireError.malformed("audio frame out of range") }
                 return .audio(AudioChunk(startFrame: start, frameCount: Int(count), samples: Data(samples)))
             case 5:
-                let msg = try decoder.decode(NowPlayingMsg.self, from: payload)
+                var msg = try decoder.decode(NowPlayingMsg.self, from: payload)
                 guard msg.tracks.count <= WireLimits.maxTracks else { throw WireError.malformed("too many tracks") }
                 try msg.tracks.forEach { try $0.validate() }
+                // Shown on every Speaker: one clean line each (WireText).
+                for i in msg.tracks.indices {
+                    msg.tracks[i].title = WireText.displayText(msg.tracks[i].title, maxCharacters: WireLimits.maxTitleCharacters)
+                    msg.tracks[i].artist = msg.tracks[i].artist.map {
+                        WireText.displayText($0, maxCharacters: WireLimits.maxTitleCharacters)
+                    }
+                }
                 return .nowPlaying(msg)
             case 6:
                 // Display-only values: sanitize instead of dropping the connection.
@@ -322,10 +431,14 @@ public enum WireCodec {
                 msg.trimMs = finite(msg.trimMs)
                 msg.outputLatencyMs = finite(msg.outputLatencyMs)
                 if !msg.volume.isFinite { msg.volume = 0 }
-                msg.outputDevice = String(msg.outputDevice.prefix(WireLimits.maxStringBytes))
+                msg.outputDevice = WireText.displayText(msg.outputDevice, maxCharacters: WireLimits.maxDeviceCharacters)
                 return .status(msg)
             case 7: return .bye(String(decoding: payload.prefix(WireLimits.maxStringBytes), as: UTF8.self))
             case 9: return .pending(String(decoding: payload.prefix(WireLimits.maxStringBytes), as: UTF8.self))
+            case 10, 11, 12:
+                guard payload.count == PairingCode.nonceBytes else { throw WireError.malformed("pairing value") }
+                let bytes = Data(payload)
+                return type == 10 ? .pairCommit(bytes) : type == 11 ? .pairNonce(bytes) : .pairReveal(bytes)
             case 8:
                 guard payload.count == 8 else { throw WireError.malformed("ping") }
                 let t = payload.withUnsafeBytes { Int64(littleEndian: $0.loadUnaligned(fromByteOffset: 0, as: Int64.self)) }
@@ -335,8 +448,29 @@ public enum WireCodec {
         } catch let e as WireError {
             throw e
         } catch {
-            throw WireError.malformed("json: \(error)")
+            throw WireError.malformed(jsonFailure(error))
         }
+    }
+
+    /// What went wrong, without the decoder's own text: that can quote the peer's values (an
+    /// unknown enum raw value, a number that doesn't fit), and the reason ends up on screen and in
+    /// the log. Just the kind of error and where ("json: invalid value at source").
+    static func jsonFailure(_ error: Error) -> String {
+        guard let error = error as? DecodingError else { return "json" }
+        let kind: String
+        var path: [CodingKey]
+        switch error {
+        case .typeMismatch(_, let context): (kind, path) = ("type mismatch", context.codingPath)
+        case .valueNotFound(_, let context): (kind, path) = ("missing value", context.codingPath)
+        case .keyNotFound(let key, let context): (kind, path) = ("missing key", context.codingPath + [key])
+        case .dataCorrupted(let context): (kind, path) = ("invalid value", context.codingPath)
+        @unknown default: return "json"
+        }
+        // Our own CodingKeys and array indices; cleaned anyway, should a message ever have a
+        // dictionary whose keys come from the peer.
+        let location = WireText.displayText(path.map { $0.intValue.map(String.init) ?? $0.stringValue }
+                                                .joined(separator: "."), maxCharacters: 64)
+        return location.isEmpty ? "json: \(kind)" : "json: \(kind) at \(location)"
     }
 }
 

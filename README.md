@@ -38,6 +38,9 @@ swift test
 
 ## Put it on the second Mac
 
+Both Macs need version 2.0 (or newer): it speaks a new, encrypted protocol. A 2.0 Host tells an
+older Speaker to update, and a 2.0 Speaker says when the Host is older and needs updating.
+
 Either build it there the same way, or copy the app:
 
 ```bash
@@ -61,13 +64,28 @@ xattr -dr com.apple.quarantine /Applications/MacAudioSync.app
    show up, type the Host's IP address (System Settings › Wi-Fi › Details) in the address field.
 4. Optional: set one Mac to **Left** and the other to **Right** under *Output*.
 
-By default the Host asks before a new Mac can join: click **Allow** under *Waiting to Connect*
-(each Mac is remembered; you can forget it later). Turn off "Ask before new Macs connect" to let
-any Mac on the network join.
+By default the Host asks before a new Mac can join. When a Mac first connects, both Macs show the
+same six-digit code: the Host under the Mac's name in *Waiting to Connect*, the Speaker while it
+waits. Click **Allow** only if the codes match (otherwise **Deny**); the Host asks once more,
+naming the code, so look at the Speaker again before you confirm. The Host remembers each allowed
+Mac by its key, not its name, and lets it in without asking from then on; **Forget** it (under
+"Ask before new Macs connect") to be asked again. Macs allowed by an earlier version have to be
+allowed again. Turn off "Ask before new Macs connect" to let any Mac on the network join; the audio
+is encrypted either way.
+
+A Speaker waits at most 10 minutes for someone to click Allow, and gives up if pairing is
+interrupted three times (each attempt shows a new code). It then says why; click **Connect** to
+try again.
 
 The first time, macOS asks for permission to find devices on the local network (allow it on both
 Macs), and the Host may ask whether to accept incoming connections (allow). System Audio asks for
 **System Audio Recording** permission on first use.
+
+Each Mac keeps its key in the login keychain. After you install a new build, macOS may ask once,
+when you start hosting or connect, whether MacAudioSync may use it: click **Always Allow**. With
+Deny, that Mac uses a temporary key until you quit, so a Host asks to allow it again. The key
+belongs to that Mac: a keychain or user folder moved to another Mac (Migration Assistant, a
+restored backup) doesn't bring it along, so the other Mac makes its own and Hosts ask to allow it.
 
 ### Calibrating
 
@@ -91,7 +109,8 @@ makes that Mac play later. Trim is remembered per Mac.
   small rate correction (≤ 0.1 %, inaudible) keeps it locked to the timeline. A 64-tap windowed-sinc
   resampler handles the correction and 44.1/48 kHz differences.
 - **Network.** TCP (Bonjour `_macaudiosync._tcp`, port 52740) carries control messages and 16-bit
-  PCM (about 1.4 Mbit/s); a separate UDP port carries clock sync.
+  PCM (about 1.4 Mbit/s), encrypted and authenticated (Noise XX handshake, then ChaCha20-Poly1305);
+  a separate UDP port carries clock sync, which is not.
 
 See [DESIGN.md](DESIGN.md) for details.
 
@@ -116,5 +135,9 @@ $B --analyze /tmp/host.wav /tmp/speaker.wav
 - **Dropouts on busy Wi-Fi**: move closer to the router, or use Ethernet on one Mac. With System
   Audio, raise the latency.
 
-The audio travels unencrypted over your local network. "Ask before new Macs connect" controls who
-receives it, but it is a consent prompt, not encryption.
+Audio and control messages are encrypted and authenticated, and with "Ask before new Macs connect"
+on, only Macs you allowed receive the audio. The clock-sync packets (UDP) are not: someone on your
+network could throw a Speaker out of sync, but not listen in or change what it plays. The code
+protects the Host, which only lets in the Mac you compared it with: with the limits above, a device
+relaying between the two Macs gets matching codes about once in 10,000 to 20,000 Connect clicks. A
+Speaker plays whatever Host it connects to. Details in [DESIGN.md](DESIGN.md#security).

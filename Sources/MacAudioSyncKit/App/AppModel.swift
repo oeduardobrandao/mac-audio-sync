@@ -43,7 +43,11 @@ public final class AppModel: ObservableObject {
         static let trimMs = "trimMs"
         static let muted = "muted"
         static let requireApproval = "requireApproval"
-        static let approvedSpeakers = "approvedSpeakers"
+        /// Paired Speakers: key fingerprint → last known name.
+        static let pairedSpeakers = "pairedSpeakers"
+        /// Before pairing, Speakers were remembered by a self-reported device ID that anyone could
+        /// copy. Those IDs mean nothing now: the entry is removed, not migrated.
+        static let legacyApprovedSpeakers = "approvedSpeakers"
     }
 
     /// The model driving the app's window (for the app delegate's quit handling).
@@ -132,10 +136,17 @@ public final class AppModel: ObservableObject {
             hostEngine?.requiresApproval = requireApproval
         }
     }
-    /// Speakers waiting for Allow / Deny.
+    /// Speakers waiting for Allow / Deny, each with the pairing code its own screen shows.
     @Published public private(set) var pendingSpeakers: [PendingSpeaker] = []
-    /// Macs that connect without asking: device ID → last known name.
-    @Published public private(set) var approvedSpeakers: [String: String]
+    /// Paired Macs, which connect without asking: key fingerprint (KeyFingerprint) → last known name.
+    @Published public private(set) var pairedSpeakers: [String: String]
+
+    // MARK: Identity
+
+    /// KeyFingerprint of this Mac's key; nil until the key is first needed (see `identity()`).
+    @Published public private(set) var identityFingerprint: String?
+    /// "3fa2 91c0 77de 0b14" for display, once the key has been loaded.
+    public var shortIdentityFingerprint: String? { identityFingerprint.map(KeyFingerprint.short) }
 
     // MARK: Speaker state
 
@@ -212,16 +223,26 @@ public final class AppModel: ObservableObject {
     // MARK: Owned objects
 
     private let defaults: UserDefaults
+    private let identityStore: IdentityStore
+    /// Loaded on first use (identity()); the same key for hosting and for connecting.
+    private var loadedIdentity: IdentityKey?
+    /// Every engine's pairing exchanges come out of this one budget, so Stop and Start Hosting
+    /// don't refill it (it lasts until the app quits).
+    let pairingBudget = PairingBudget()
     let output: OutputEngine
     private let hostTCPPort: UInt16
     private let hostServiceName: String
     /// Tests turn the Bonjour advertisement off (no mDNS traffic / local-network prompt).
     var advertisesHost = true
+    /// Tests turn the Speaker role's Bonjour browse off, for the same reason (set before switching
+    /// to the Speaker role).
+    var browsesForHosts = true
     private let fileSource = FileSource()
     private let clickSource = ClickSource()
     let systemAudioSource: SystemAudioSource
     private(set) var hostEngine: HostEngine?
-    private var session: SpeakerSession?
+    /// Created on the first connection in the Speaker role (speakerSession()).
+    private(set) var session: SpeakerSession?
     private var browser: HostBrowser?
     /// What we last asked the engine to run; reconciled with the engine after activation.
     private var requestedSource: SourceKind = .none
@@ -248,15 +269,21 @@ public final class AppModel: ObservableObject {
     private var teardownsInFlight = 0
     private var afterTeardowns: [@MainActor () -> Void] = []
 
-    public convenience init(defaults: UserDefaults = .standard) {
+    /// `identityStore`: where this Mac's key lives (the login keychain). It is read the first time
+    /// the key is needed — when hosting starts or a connection to a Host starts — never here.
+    public convenience init(defaults: UserDefaults = .standard,
+                            identityStore: IdentityStore = KeychainIdentityStore()) {
         self.init(defaults: defaults, outputBackend: .device, hostTCPPort: AppConstants.tcpPort,
-                  hostServiceName: DeviceIdentity.name)
+                  hostServiceName: DeviceIdentity.name, identityStore: identityStore)
         Self.current = self
     }
 
-    /// Tests: a virtual output, an ephemeral host port and a test service name.
-    init(defaults: UserDefaults, outputBackend: OutputEngine.Backend, hostTCPPort: UInt16, hostServiceName: String) {
+    /// Tests: a virtual output, an ephemeral host port, a test service name and an identity store
+    /// that never touches the keychain (EphemeralIdentityStore).
+    init(defaults: UserDefaults, outputBackend: OutputEngine.Backend, hostTCPPort: UInt16, hostServiceName: String,
+         identityStore: IdentityStore) {
         self.defaults = defaults
+        self.identityStore = identityStore
         self.output = OutputEngine(backend: outputBackend)
         self.hostTCPPort = hostTCPPort
         self.hostServiceName = hostServiceName
@@ -273,7 +300,10 @@ public final class AppModel: ObservableObject {
         trimMs = min(max(defaults.object(forKey: Keys.trimMs) as? Double ?? 0, -100), 100)
         muted = defaults.object(forKey: Keys.muted) as? Bool ?? false
         requireApproval = defaults.object(forKey: Keys.requireApproval) as? Bool ?? true
-        approvedSpeakers = defaults.dictionary(forKey: Keys.approvedSpeakers) as? [String: String] ?? [:]
+        defaults.removeObject(forKey: Keys.legacyApprovedSpeakers)
+        // Anything that isn't a fingerprint could never match a Speaker's key: drop it.
+        let paired = defaults.dictionary(forKey: Keys.pairedSpeakers) as? [String: String] ?? [:]
+        pairedSpeakers = paired.filter { KeyFingerprint.isValid($0.key) }
         systemAudioSource = SystemAudioSource(latencyMs: latency)
 
         output.channelMode = channelMode
@@ -458,13 +488,10 @@ public final class AppModel: ObservableObject {
         case .host:
             break // hosting starts on demand
         case .speaker:
-            let session = SpeakerSession(output: output)
-            session.onStatus = { [weak self, weak session] status in
-                onMain {
-                    guard let self, let session, self.session === session else { return }
-                    self.speakerStatusChanged(status)
-                }
-            }
+            // The SpeakerSession comes with the first connection (speakerSession()): it needs this
+            // Mac's key, which is only loaded then.
+            ownDropouts = UnderrunTracker()
+            guard browsesForHosts else { break }
             let browser = HostBrowser()
             browser.onChange = { [weak self, weak browser] hosts in
                 onMain {
@@ -474,11 +501,25 @@ public final class AppModel: ObservableObject {
                     self.discoveredHosts = hosts
                 }
             }
-            self.session = session
             self.browser = browser
-            ownDropouts = UnderrunTracker()
             browser.start()
         }
+    }
+
+    /// This Mac's key, loaded from the identity store the first time it is needed and kept for
+    /// the app's lifetime (hosting and connecting use the same key).
+    ///
+    /// Runs on the main thread, once: reading the keychain is normally quick, but macOS may ask
+    /// the user to allow access first (e.g. after the app was rebuilt or moved), and the window
+    /// waits for that answer. That happens at most once per launch, right after the user started
+    /// hosting (Start Hosting, Play, …) or connecting to a Host, so the wait follows what they just
+    /// did; it is never part of opening the window.
+    private func identity() -> IdentityKey {
+        if let loadedIdentity { return loadedIdentity }
+        let key = identityStore.loadIdentity()
+        loadedIdentity = key
+        identityFingerprint = key.fingerprint
+        return key
     }
 
     private func leave(_ role: AppRole) {
@@ -512,11 +553,13 @@ public final class AppModel: ObservableObject {
             return
         }
         if !output.isRunning { startOutput() }
-        let engine = HostEngine(serviceName: hostServiceName, output: output, tcpPort: hostTCPPort)
+        let engine = HostEngine(serviceName: hostServiceName, output: output, tcpPort: hostTCPPort,
+                                identity: identity(), pairingBudget: pairingBudget)
         engine.advertisesService = advertisesHost
         engine.playLocally = playLocally
         engine.requiresApproval = requireApproval
-        engine.approvedDeviceIDs = Set(approvedSpeakers.keys)
+        // Before start(): a paired Speaker that connects right away must not be asked again.
+        engine.approvedKeys = Set(pairedSpeakers.keys)
         engine.onSpeakersChanged = { [weak self, weak engine] speakers in
             onMain {
                 guard let self, let engine, self.hostEngine === engine else { return }
@@ -684,15 +727,16 @@ public final class AppModel: ObservableObject {
         }
         hostDropouts.retain(ids: Set(list.map(\.id)))
         setIfChanged(\.speakersWithDropouts, hostDropouts.recentIncreases(nowNs: nowNs))
-        // Keep the names of allowed Macs current for the "Allowed Macs" list.
-        var names = approvedSpeakers
-        for speaker in list where names[speaker.id] != nil { names[speaker.id] = speaker.name }
-        if names != approvedSpeakers { setApprovedSpeakers(names) }
+        // Keep the names of paired Macs current for the "Allowed Macs" list.
+        var names = pairedSpeakers
+        for speaker in list where names[speaker.fingerprint] != nil { names[speaker.fingerprint] = speaker.name }
+        if names != pairedSpeakers { setPairedSpeakers(names) }
     }
 
     // MARK: Approval
 
-    private func pendingChanged(_ list: [PendingSpeaker]) {
+    /// The engine's pending list (internal so tests can stand in for the engine).
+    func pendingChanged(_ list: [PendingSpeaker]) {
         let known = Set(pendingSpeakers.map(\.id))
         pendingSpeakers = list
         if list.contains(where: { !known.contains($0.id) }) {
@@ -701,36 +745,47 @@ public final class AppModel: ObservableObject {
         }
     }
 
-    /// Lets a waiting Speaker in and remembers it.
+    /// Lets a waiting Speaker in and pairs with it: its key (proven by the handshake) is
+    /// remembered, so it connects without asking from now on. The user should only click Allow
+    /// when the Speaker shows the same pairing code.
+    ///
+    /// `speaker` is the row as the user confirmed it. Only if it is still listed with that key and
+    /// that code does anything happen: when the Speaker reconnected in the meantime its row shows
+    /// a new code, which the user hasn't compared yet. (The Host approves by key, so this check
+    /// is all it takes: a code that matched was this key's.)
     public func allow(_ speaker: PendingSpeaker) {
-        var names = approvedSpeakers
-        names[speaker.id] = speaker.name
-        setApprovedSpeakers(names)
-        pendingSpeakers.removeAll { $0.id == speaker.id }
-        hostEngine?.approve(deviceID: speaker.id)
+        guard let current = pendingSpeakers.first(where: {
+            $0.fingerprint == speaker.fingerprint && $0.code == speaker.code
+        }) else { return }
+        var names = pairedSpeakers
+        names[current.fingerprint] = current.name
+        setPairedSpeakers(names)
+        pendingSpeakers.removeAll { $0.id == current.id }
+        hostEngine?.approve(fingerprint: current.fingerprint)
     }
 
+    /// Turns the waiting Speaker away (it stops retrying); nothing is remembered.
     public func deny(_ speaker: PendingSpeaker) {
         pendingSpeakers.removeAll { $0.id == speaker.id }
-        hostEngine?.deny(deviceID: speaker.id)
+        hostEngine?.deny(fingerprint: speaker.fingerprint)
     }
 
-    /// The Mac will have to be allowed again the next time it connects.
-    public func forgetApprovedSpeaker(id: String) {
-        var names = approvedSpeakers
-        names[id] = nil
-        setApprovedSpeakers(names)
-        hostEngine?.approvedDeviceIDs = Set(names.keys)
+    /// The Mac with this key will have to be allowed again the next time it connects.
+    public func forgetPairedSpeaker(fingerprint: String) {
+        var names = pairedSpeakers
+        names[fingerprint] = nil
+        setPairedSpeakers(names)
+        hostEngine?.approvedKeys = Set(names.keys)
     }
 
-    public func forgetAllApprovedSpeakers() {
-        setApprovedSpeakers([:])
-        hostEngine?.approvedDeviceIDs = []
+    public func forgetAllPairedSpeakers() {
+        setPairedSpeakers([:])
+        hostEngine?.approvedKeys = []
     }
 
-    private func setApprovedSpeakers(_ names: [String: String]) {
-        approvedSpeakers = names
-        defaults.set(names, forKey: Keys.approvedSpeakers)
+    private func setPairedSpeakers(_ names: [String: String]) {
+        pairedSpeakers = names
+        defaults.set(names, forKey: Keys.pairedSpeakers)
     }
 
     // MARK: Music files
@@ -783,7 +838,7 @@ public final class AppModel: ObservableObject {
 
     public func connectManually() {
         let text = manualAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard session != nil, !text.isEmpty else { return }
+        guard role == .speaker, !isShutDown, !text.isEmpty else { return }
         guard let endpoint = SpeakerClient.endpoint(fromManualAddress: text) else {
             report("“\(text)” is not a valid address. Use an IP address or host name, optionally with :port.", .connection)
             return
@@ -793,12 +848,15 @@ public final class AppModel: ObservableObject {
     }
 
     /// SpeakerSession.connect replaces any current connection itself. It attaches the output on
-    /// `welcome`, so it waits for a Host that is still stopping to let go of it.
+    /// `welcome`, so it waits for a Host that is still stopping to let go of it. A new click starts
+    /// fresh: the session's pairing bounds count from it, and an earlier give-up's message goes.
     private func startConnection(_ info: ConnectedHostInfo, endpoint: NWEndpoint) {
-        guard let session else { return }
+        guard role == .speaker, !isShutDown else { return }
+        let session = speakerSession()
         connectGeneration += 1
         let generation = connectGeneration
         declinedBy = nil
+        clearError(.connection)
         connectedHost = info
         whenTeardownsFinished { [weak self] in
             guard let self, self.connectGeneration == generation, self.session === session else { return }
@@ -814,9 +872,24 @@ public final class AppModel: ObservableObject {
         runTeardown { session.disconnect() }
     }
 
+    /// The Speaker role's session, created on the first connection with this Mac's key.
+    private func speakerSession() -> SpeakerSession {
+        if let session { return session }
+        let session = SpeakerSession(output: output, identity: identity())
+        session.onStatus = { [weak self, weak session] status in
+            onMain {
+                guard let self, let session, self.session === session else { return }
+                self.speakerStatusChanged(status)
+            }
+        }
+        self.session = session
+        return session
+    }
+
     private static let ownID = "self"
 
-    private func speakerStatusChanged(_ status: SpeakerStatus) {
+    /// The session's status (internal so tests can stand in for the session).
+    func speakerStatusChanged(_ status: SpeakerStatus) {
         speakerStatus = status
         let nowNs = HostClock.nowNs()
         ownDropouts.record(id: Self.ownID, underruns: status.render.underruns, nowNs: nowNs)
@@ -829,18 +902,34 @@ public final class AppModel: ObservableObject {
             // the same failure arrive with connectedHost already cleared.)
             guard let host = connectedHost else { break }
             declinedBy = host.name
-            connectGeneration += 1
-            connectedHost = nil
-            if let session { runTeardown { session.disconnect() } }
+            endConnection()
+        case .failed(let reason) where status.stoppedRetrying:
+            // The session gave up by itself (pairing interrupted too often, or not accepted in
+            // time): a connection error, and Connect starts over.
+            guard connectedHost != nil else { break }
+            report(reason, .connection)
+            endConnection()
         default:
             break
         }
     }
 
-    /// The Host's deny() closes with `bye("not accepted")`; SpeakerSession turns that into
-    /// `.failed("<host> declined this Mac")` (older builds: "Host ended the session: not accepted").
-    static func isDeclined(_ reason: String) -> Bool {
-        reason.hasSuffix("declined this Mac") || reason.localizedCaseInsensitiveContains(HostServer.notAcceptedReason)
+    /// After the session stopped by itself: forget the Host and let the session wind down.
+    private func endConnection() {
+        connectGeneration += 1
+        connectedHost = nil
+        if let session { runTeardown { session.disconnect() } }
+    }
+
+    /// The Host's deny() closes with a sealed `bye("not accepted")`, which SpeakerSession turns into
+    /// `.failed("<host> declined this Mac")` — the host label being the endpoint this Mac dialled.
+    /// Only that wording counts. A plaintext `bye` (unauthenticated: anyone on the LAN can send one
+    /// before the handshake) only ever shows up as "refused by host…", with any "declined" or
+    /// "not accepted" in its text dropped by SpeakerClient, so it is retried like any other loss.
+    /// The session's other final failures (pairing interrupted too often, not accepted in time)
+    /// are worded differently: they are connection errors, not a decline.
+    nonisolated static func isDeclined(_ reason: String) -> Bool {
+        reason.hasSuffix(SpeakerSession.declinedSuffix) && !reason.hasPrefix("refused by host")
     }
 }
 

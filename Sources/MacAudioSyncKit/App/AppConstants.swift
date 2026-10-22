@@ -18,7 +18,7 @@ public enum AppConstants {
     public static let joinBacklogFrames: Int64 = 5 * 48_000
     /// Max frames per audio wire message.
     public static let maxFramesPerChunk = 4096
-    public static let appVersion = "1.0"
+    public static let appVersion = "2.0"
 }
 
 /// The single source of local time for anything sync-related. Never use Date/DispatchTime for
@@ -28,17 +28,9 @@ public enum HostClock {
     public static func ticksToNs(_ ticks: UInt64) -> Int64 { sc_ticks_to_ns(ticks) }
 }
 
+/// This Mac's display name. (Its identity is a key: IdentityKey / IdentityStore.)
 public enum DeviceIdentity {
     public static var name: String {
         Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-    }
-
-    /// Stable per-install identifier.
-    public static var id: String {
-        let key = "deviceID"
-        if let existing = UserDefaults.standard.string(forKey: key) { return existing }
-        let fresh = UUID().uuidString
-        UserDefaults.standard.set(fresh, forKey: key)
-        return fresh
     }
 }

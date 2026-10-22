@@ -119,12 +119,13 @@ struct ApprovalSettingsView: View {
         VStack(alignment: .leading, spacing: 4) {
             Toggle("Ask before new Macs connect", isOn: $model.requireApproval)
             Text(model.requireApproval
-                 ? "A Mac that hasn't been allowed before waits until you click Allow."
-                 : "Any Mac on this network can connect and play.")
+                 ? "A Mac that hasn't been allowed before waits until you click Allow. Both Macs show a code: "
+                    + "allow it only if the codes match."
+                 : "Any Mac on this network can connect and play. The audio is encrypted either way.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            if !model.approvedSpeakers.isEmpty {
+            if !model.pairedSpeakers.isEmpty {
                 AllowedMacsView()
             }
         }
@@ -135,15 +136,40 @@ struct AllowedMacsView: View {
     @EnvironmentObject private var model: AppModel
     @State private var expanded = false
 
+    /// The disclosure label. With asking off nobody is asked, so it only says what the list
+    /// will mean once asking is back on.
+    static func summary(count: Int, asking: Bool) -> String {
+        if asking {
+            return count == 1 ? "1 Mac is allowed to connect without asking"
+                              : "\(count) Macs are allowed to connect without asking"
+        }
+        return count == 1 ? "1 Mac is remembered; with asking on it connects without a code"
+                          : "\(count) Macs are remembered; with asking on they connect without a code"
+    }
+
+    static func forgetHelp(asking: Bool) -> String {
+        asking ? "Ask again the next time this Mac connects"
+               : "With asking on, this Mac would have to be allowed again"
+    }
+
+    static func footer(asking: Bool) -> String {
+        asking ? "Forgotten Macs have to be allowed again the next time they connect."
+               : "With asking on, forgotten Macs have to be allowed again."
+    }
+
     private struct AllowedMac: Identifiable {
+        /// Its key fingerprint.
         var id: String
         var name: String
     }
 
     private var macs: [AllowedMac] {
-        model.approvedSpeakers
+        model.pairedSpeakers
             .map { AllowedMac(id: $0.key, name: $0.value) }
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .sorted { a, b in
+                let order = a.name.localizedStandardCompare(b.name)
+                return order == .orderedSame ? a.id < b.id : order == .orderedAscending
+            }
     }
 
     var body: some View {
@@ -155,31 +181,42 @@ struct AllowedMacsView: View {
                             .foregroundStyle(.secondary)
                         Text(mac.name)
                             .lineLimit(1)
+                        // Two Macs may share a name; their keys tell them apart.
+                        Text(KeyFingerprint.short(mac.id))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .help("Its key: that Mac shows the same under “This Mac's key”")
                         Spacer()
-                        Button("Forget") { model.forgetApprovedSpeaker(id: mac.id) }
-                            .help("Ask again the next time this Mac connects")
+                        Button("Forget") { model.forgetPairedSpeaker(fingerprint: mac.id) }
+                            .help(Self.forgetHelp(asking: model.requireApproval))
                     }
                 }
                 HStack {
-                    Text("Forgotten Macs have to be allowed again the next time they connect.")
+                    Text(Self.footer(asking: model.requireApproval))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Forget All") { model.forgetAllApprovedSpeakers() }
+                    Button("Forget All") { model.forgetAllPairedSpeakers() }
                 }
             }
             .controlSize(.small)
             .padding(.top, 4)
         } label: {
-            Text(macs.count == 1 ? "1 Mac is allowed to connect without asking"
-                                 : "\(macs.count) Macs are allowed to connect without asking")
+            Text(Self.summary(count: macs.count, asking: model.requireApproval))
                 .font(.caption)
         }
     }
 }
 
+/// One row per waiting Speaker. Its name comes from the network, so it only ever appears on a
+/// line of its own (cleaned and cut to one line), never inside an instruction. Allow asks once
+/// more, naming the code the row showed when it was clicked; allow() ignores the answer if the
+/// row has a different code by then.
 struct PendingSpeakersView: View {
     @EnvironmentObject private var model: AppModel
+    /// The row as it was when its Allow was clicked.
+    @State private var confirming: PendingSpeaker?
 
     var body: some View {
         GroupBox {
@@ -195,14 +232,23 @@ struct PendingSpeakersView: View {
                             Text(speaker.name)
                                 .fontWeight(.medium)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                             Text("\(speaker.address) · wants to play this Mac's audio")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
+                            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                PairingCodeText(code: speaker.code)
+                                Text("Allow only if that Mac shows this code.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.top, 4)
                         }
                         Spacer(minLength: 8)
                         Button("Deny") { model.deny(speaker) }
-                        Button("Allow") { model.allow(speaker) }
+                        Button("Allow") { confirming = speaker }
                             .buttonStyle(.borderedProminent)
                     }
                     .padding(.vertical, 8)
@@ -212,6 +258,43 @@ struct PendingSpeakersView: View {
         } label: {
             Label("Waiting to Connect", systemImage: "hand.raised")
         }
+        .alert(confirming.map { "Allow “\($0.name)”?" } ?? "Allow this Mac?", isPresented: isConfirming,
+               presenting: confirming) { speaker in
+            Button("Allow") { model.allow(speaker) }
+            Button("Cancel", role: .cancel) {}
+        } message: { speaker in
+            Text("Only if that Mac shows \(speaker.code).")
+        }
+        // The row changed under the dialog (the Speaker reconnected with a new code, or left): the
+        // code it names is no longer the one to compare.
+        .onChange(of: model.pendingSpeakers) { list in
+            guard let shown = confirming else { return }
+            if !list.contains(where: { $0.fingerprint == shown.fingerprint && $0.code == shown.code }) {
+                confirming = nil
+            }
+        }
+    }
+
+    private var isConfirming: Binding<Bool> {
+        Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } })
+    }
+}
+
+/// A pairing code ("123 456") large enough to compare at a glance across the room.
+struct PairingCodeText: View {
+    let code: String
+
+    var body: some View {
+        Text(code)
+            .font(.system(.title2, design: .monospaced, weight: .semibold))
+            .accessibilityLabel(Self.spokenLabel(code))
+    }
+
+    /// "Pairing code 0 4 1, 0 7 4" for "041 074": VoiceOver reads each digit, with a pause
+    /// between the groups, instead of "forty-one, seventy-four".
+    static func spokenLabel(_ code: String) -> String {
+        let groups = code.split(separator: " ").map { $0.map(String.init).joined(separator: " ") }
+        return "Pairing code " + groups.joined(separator: ", ")
     }
 }
 

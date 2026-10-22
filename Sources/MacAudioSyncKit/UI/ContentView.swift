@@ -16,6 +16,7 @@ struct ContentView: View {
                 case .speaker: SpeakerView()
                 }
                 OutputSection()
+                IdentityFooter()
             }
             .padding(20)
             .animation(.default, value: model.lastError)
@@ -46,6 +47,31 @@ struct ErrorBanner: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.orange.opacity(0.35)))
+    }
+}
+
+/// This Mac's key fingerprint, once it has been loaded (hosting or connecting loads it): what the
+/// other Mac shows next to this one ("Host key" on a Speaker, the Allowed Macs list on a Host).
+struct IdentityFooter: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        if let key = model.shortIdentityFingerprint {
+            Text("This Mac's key: \(key)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help(Self.help(for: model.role))
+        }
+    }
+
+    /// What the key is good for in this role.
+    static func help(for role: AppRole) -> String {
+        switch role {
+        case .host: return "Speakers show this as “Host key”; compare it if in doubt."
+        case .speaker: return "Hosts recognise this Mac by its key, not its name."
+        }
     }
 }
 
@@ -170,7 +196,11 @@ struct StatusSummary: Equatable {
             return
         }
         if status.awaitingApproval {
-            self.init(text: "Waiting for \(hostName) to accept this Mac…", health: .warning)
+            // The code first: the Host's name comes from the network (a Bonjour name, cleaned but
+            // up to 63 bytes of anyone's choosing), and this one line is cut at its end.
+            let text = status.pairingCode.map { "Code \($0) · waiting for \(hostName) to accept this Mac…" }
+                ?? "Waiting for \(hostName) to accept this Mac…"
+            self.init(text: text, health: .warning)
             return
         }
         switch status.connection {
@@ -200,7 +230,7 @@ struct StatusSummary: Equatable {
                 self.init(text: "Connected to \(hostName) · ready", health: .idle)
             }
         case .failed(let reason):
-            self.init(text: "Connection lost: \(reason) · retrying", health: .bad)
+            self.init(text: status.stoppedRetrying ? reason : "Connection lost: \(reason) · retrying", health: .bad)
         }
     }
 

@@ -11,7 +11,7 @@ final class WireProtocolTests: XCTestCase {
 
     private static func allMessages(rng: inout WireTestRNG) -> [WireMessage] {
         [
-            .hello(HelloMsg(deviceName: "Eduardo’s MacBook Air ✨", deviceID: "6F1C-42", appVersion: "1.0")),
+            .hello(HelloMsg(deviceName: "Eduardo’s MacBook Air ✨", appVersion: "1.0")),
             .welcome(WelcomeMsg(hostName: "Studio Mac", sessionID: "8E5B2C1A-0D4F-4C7E-9A61-3F0B9D2E7C55", timePort: 52741)),
             .timeline(TimelineMsg(segments: [])),
             .timeline(TimelineMsg(segments: [
@@ -36,6 +36,9 @@ final class WireProtocolTests: XCTestCase {
             .ping(Int64.max),
             .pending("Waiting for Studio Mac to accept this Mac"),
             .pending(""),
+            .pairCommit(rng.bytes(PairingCode.nonceBytes)),
+            .pairNonce(rng.bytes(PairingCode.nonceBytes)),
+            .pairReveal(rng.bytes(PairingCode.nonceBytes)),
         ]
     }
 
@@ -44,12 +47,33 @@ final class WireProtocolTests: XCTestCase {
     func testRoundTripEveryMessageType() throws {
         var rng = WireTestRNG(seed: 0x5EED_0101)
         let messages = Self.allMessages(rng: &rng)
-        XCTAssertEqual(Set(messages.map(\.typeByte)), Set(1...9), "fixture must cover every type")
+        XCTAssertEqual(Set(messages.map(\.typeByte)), Set(1...12), "fixture must cover every type")
         for message in messages {
             var framer = WireFramer()
             let decoded = try framer.push(WireCodec.encode(message))
             XCTAssertEqual(decoded, [message])
         }
+    }
+
+    func testEncodeBodyIsTheFrameWithoutItsLengthPrefix() throws {
+        // What a SecureChannel record carries.
+        var rng = WireTestRNG(seed: 0xB0D1)
+        for message in Self.allMessages(rng: &rng) {
+            let body = WireCodec.encodeBody(message)
+            XCTAssertEqual(body.first, message.typeByte)
+            XCTAssertEqual(Self.lengthPrefix(UInt32(body.count)) + body, WireCodec.encode(message))
+            XCTAssertEqual(try WireCodec.decode(body: body), message)
+        }
+    }
+
+    func testHelloCarriesNoDeviceID() throws {
+        // Speakers are identified by their handshake key; hello has nothing to copy.
+        let body = WireCodec.encodeBody(.hello(HelloMsg(deviceName: "Desk", appVersion: "2.0")))
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body.dropFirst()) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), ["proto", "deviceName", "appVersion"])
+        // A v1 hello's extra field is ignored rather than an error (the Host refuses v1 before this).
+        let v1 = Data([1]) + Data(#"{"proto":1,"deviceName":"Old","deviceID":"x","appVersion":"1.0"}"#.utf8)
+        XCTAssertEqual(try WireCodec.decode(body: v1), .hello(HelloMsg(proto: 1, deviceName: "Old", appVersion: "1.0")))
     }
 
     func testFrameLayout() throws {
@@ -201,6 +225,30 @@ final class WireProtocolTests: XCTestCase {
         }
     }
 
+    func testDecodingErrorsDoNotQuoteThePeer() throws {
+        // An unknown enum value: the decoder's own message quotes it, bidi override and all, and
+        // the error ends up in the Speaker's "Connection lost: …" line.
+        let source = "Studio\u{202E}" + String(repeating: "x", count: 50_000)
+        let body = Data([5]) + Data(#"{"source":"\#(source)","isPlaying":false,"tracks":[]}"#.utf8)
+        XCTAssertThrowsError(try WireCodec.decode(body: body)) { error in
+            XCTAssertEqual(error as? WireError, .malformed("json: invalid value at source"))
+        }
+        // Where, and which kind of error; never the value.
+        XCTAssertThrowsError(try WireCodec.decode(body: Data([1]) + Data(#"{"proto":"‮x"}"#.utf8))) { error in
+            XCTAssertEqual(error as? WireError, .malformed("json: type mismatch at proto"))
+        }
+        XCTAssertThrowsError(try WireCodec.decode(body: Data([1]) + Data(#"{"proto":2}"#.utf8))) { error in
+            XCTAssertEqual(error as? WireError, .malformed("json: missing key at deviceName"))
+        }
+        XCTAssertThrowsError(try WireCodec.decode(body: Data([3]) + Data("\u{202E}not json".utf8))) { error in
+            XCTAssertEqual(error as? WireError, .malformed("json: invalid value"))
+        }
+        let track = #"{"streamStartFrame":"\#u{202E}","trackOffsetSec":0,"title":"t"}"#
+        XCTAssertThrowsError(try WireCodec.decode(body: Data([5]) + Data(#"{"source":"files","isPlaying":true,"tracks":[\#(track)]}"#.utf8))) { error in
+            XCTAssertEqual(error as? WireError, .malformed("json: type mismatch at tracks.0.streamStartFrame"))
+        }
+    }
+
     func testPendingLayoutAndLongTextIsTruncated() throws {
         XCTAssertEqual(Array(WireCodec.encode(.pending("Hi"))), [0, 0, 0, 3, 9, 0x48, 0x69])
         // Display text: an oversized payload is cut to the string limit instead of dropping the link.
@@ -209,6 +257,86 @@ final class WireProtocolTests: XCTestCase {
             return XCTFail("expected pending")
         }
         XCTAssertEqual(text.utf8.count, WireLimits.maxStringBytes)
+    }
+
+    // MARK: Display text
+
+    func testDisplayNameDropsBidiControlsAndInvisibleCharacters() {
+        // An RLO would show "Kitchen" + reversed text, making one name look like another.
+        XCTAssertEqual(WireText.displayName("Kitchen\u{202E}moorgnivi\u{202C}L"), "KitchenmoorgniviL")
+        for control in ["\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}", "\u{00AD}", "\u{2066}", "\u{2069}",
+                        "\u{200E}", "\u{061C}", "\u{0000}", "\u{0007}", "\u{007F}", "\u{009B}", "\u{E000}",
+                        "\u{F8FF}", "\u{0378}", "\u{E0041}"] {
+            XCTAssertEqual(WireText.displayName("Stu\(control)dio"), "Studio", control.unicodeScalars.map { $0.value }.description)
+        }
+        // Marks and emoji presentation selectors are not format characters and stay.
+        XCTAssertEqual(WireText.displayName("Cafe\u{0301} ☕\u{FE0F}"), "Cafe\u{0301} ☕\u{FE0F}")
+        XCTAssertEqual(WireText.displayName("Eduardo’s MacBook Air ✨"), "Eduardo’s MacBook Air ✨")
+    }
+
+    func testDisplayNameCannotLookBlankOrStackMarks() {
+        // Letters and marks that draw nothing: an all-filler name is no name.
+        for filler in ["\u{3164}", "\u{115F}", "\u{1160}", "\u{FFA0}", "\u{034F}", "\u{17B4}"] {
+            XCTAssertEqual(WireText.displayName(String(repeating: filler, count: 5)), "Unnamed Mac",
+                           filler.unicodeScalars.map { $0.value }.description)
+            XCTAssertEqual(WireText.displayName("Stu\(filler)dio"), "Studio")
+        }
+        // 450 combining marks on one letter: 7 Characters, under every byte limit, and drawn over
+        // the rows above and below. Four per Character stay.
+        let stacked = "Kitchen" + String(repeating: "\u{0301}\u{0316}", count: 225)
+        XCTAssertLessThanOrEqual(stacked.utf8.count, WireLimits.maxStringBytes)
+        XCTAssertEqual(WireText.displayName(stacked), "Kitchen" + String(repeating: "\u{0301}\u{0316}", count: 2))
+        XCTAssertEqual(WireText.displayText("\u{20DD}\u{20DD}\u{20DD}\u{20DD}\u{20DD}x", maxCharacters: 9),
+                       "\u{20DD}\u{20DD}\u{20DD}\u{20DD}x", "enclosing marks count too")
+        // Real text keeps its marks: Vietnamese (decomposed), pointed Hebrew, a Devanagari conjunct,
+        // a keycap emoji.
+        for real in ["Vie\u{0323}\u{0302}t", "\u{05E9}\u{05BC}\u{05C1}\u{05B8}\u{0591}", "स्त्र्यं", "1\u{FE0F}\u{20E3}"] {
+            XCTAssertEqual(WireText.displayName(real), real)
+        }
+    }
+
+    func testDisplayNameIsOneLine() {
+        XCTAssertEqual(WireText.displayName("Living\nRoom\r\nMac\tPro"), "Living Room Mac Pro")
+        XCTAssertEqual(WireText.displayName("a\u{2028}b\u{2029}c\u{0085}d\u{000B}e\u{000C}f"), "a b c d e f")
+        // Runs of any whitespace (also no-break and ideographic spaces) become one space; trimmed.
+        XCTAssertEqual(WireText.displayName("  \n Desk \u{00A0}\u{3000}\t Mac \u{200B}\n "), "Desk Mac")
+        XCTAssertEqual(WireText.displayName("A \u{200B} B"), "A B", "a dropped character doesn't split a run")
+    }
+
+    func testDisplayNameIsCappedAndNeverEmpty() {
+        XCTAssertEqual(WireText.displayName(String(repeating: "n", count: 1024)), String(repeating: "n", count: 64))
+        // Characters, not bytes or scalars: a flag is one Character of two scalars, 8 bytes.
+        XCTAssertEqual(WireText.displayName(String(repeating: "🇧🇷", count: 100)), String(repeating: "🇧🇷", count: 64))
+        XCTAssertEqual(WireText.displayName("abc def", maxCharacters: 4), "abc", "no trailing space after the cut")
+        XCTAssertEqual(WireText.displayName(String(repeating: "x", count: 70) + "\u{202E}"), String(repeating: "x", count: 64))
+        for empty in ["", "   ", "\n\t", "\u{202E}\u{200B}", "\u{E000}"] {
+            XCTAssertEqual(WireText.displayName(empty), "Unnamed Mac")
+        }
+        XCTAssertEqual(WireText.displayText("\u{202E} \u{200B}", maxCharacters: 10), "", "displayText may be empty")
+        XCTAssertEqual(WireText.displayText("Line\nbreak\u{202E}", maxCharacters: 7), "Line br")
+    }
+
+    func testPeerDisplayStringsAreCleanedWhenDecoded() throws {
+        var status = Self.status
+        status.outputDevice = "\u{202E}Speakers\n\u{200B}" + String(repeating: "d", count: 300)
+        guard case .status(let decoded)? = try Self.push(WireCodec.encodeBody(.status(status))).first else {
+            return XCTFail("expected status")
+        }
+        XCTAssertEqual(decoded.outputDevice, "Speakers " + String(repeating: "d", count: 128 - 9))
+        XCTAssertEqual(decoded.outputDevice.count, 128)
+
+        let title = "Song\u{202E}\n" + String(repeating: "t", count: 600)
+        let nowPlaying = NowPlayingMsg(source: .files, isPlaying: true, tracks: [
+            TrackSpan(streamStartFrame: 0, trackOffsetSec: 0, title: title, artist: "\tBand\u{200D}\r\nName ", durationSec: nil),
+            TrackSpan(streamStartFrame: 1, trackOffsetSec: 0, title: "\u{2066}", artist: nil, durationSec: nil),
+        ])
+        guard case .nowPlaying(let message)? = try Self.push(WireCodec.encodeBody(.nowPlaying(nowPlaying))).first else {
+            return XCTFail("expected nowPlaying")
+        }
+        XCTAssertEqual(message.tracks[0].title, "Song " + String(repeating: "t", count: 256 - 5))
+        XCTAssertEqual(message.tracks[0].artist, "Band Name")
+        XCTAssertEqual(message.tracks[1].title, "", "an empty title stays empty")
+        XCTAssertNil(message.tracks[1].artist)
     }
 
     // MARK: Helpers

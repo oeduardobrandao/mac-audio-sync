@@ -105,7 +105,8 @@ struct HostPickerView: View {
     }
 }
 
-/// "Waiting for <host> to accept this Mac…" while the Host decides; a clear message if it declined.
+/// "Waiting for <host> to accept this Mac…" with the pairing code while the Host decides; a clear
+/// message if it declined.
 struct ApprovalNotice: View {
     @EnvironmentObject private var model: AppModel
 
@@ -113,7 +114,8 @@ struct ApprovalNotice: View {
         if let host = model.declinedBy {
             notice(icon: "hand.raised.fill", color: .red,
                    title: "“\(host)” didn't accept this Mac.",
-                   detail: "Ask whoever is at that Mac to click Allow, then connect again.")
+                   detail: "Connect again, then ask whoever is at that Mac to click Allow, but only if both "
+                       + "Macs show the same new code.")
         } else if model.speakerStatus.awaitingApproval {
             let host = model.speakerStatus.hostName ?? model.connectedHost?.name ?? "the Host"
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -122,9 +124,19 @@ struct ApprovalNotice: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Waiting for “\(host)” to accept this Mac…")
                         .fontWeight(.medium)
-                    Text("On that Mac, click Allow under “Waiting to Connect”.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let code = model.speakerStatus.pairingCode {
+                        PairingCodeText(code: code)
+                            .padding(.vertical, 2)
+                        Text("Check that the Host shows the same code next to this Mac's name, then click Allow "
+                             + "there. If the codes differ, don't.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("On that Mac, click Allow under “Waiting to Connect”.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
             .padding(.vertical, 4)
@@ -188,6 +200,8 @@ struct SpeakerStatusView: View {
         [
             ("Connection", connectionText),
             ("Host", status.hostName ?? model.connectedHost?.name ?? "—"),
+            // Proven by the handshake: the Host shows the same under “This Mac's key”.
+            ("Host key", status.hostFingerprint.map(KeyFingerprint.short) ?? "—"),
             ("Clock", clockText),
             ("Clock offset", status.clockOffsetMs.map { Fmt.ms($0, signed: true, digits: 3) } ?? "—"),
             ("Round trip", status.clockRttMs.map { Fmt.ms($0) } ?? "—"),
@@ -205,7 +219,7 @@ struct SpeakerStatusView: View {
         case .idle: return model.connectedHost == nil ? "Not connected" : "Connecting…"
         case .connecting: return "Connecting…"
         case .connected: return "Connected"
-        case .failed(let reason): return "Lost (\(reason)), retrying…"
+        case .failed(let reason): return status.stoppedRetrying ? reason : "Lost (\(reason)), retrying…"
         }
     }
 

@@ -18,7 +18,8 @@ public protocol HostSource: AnyObject {
 ///
 /// Behaviour:
 ///  - start(): starts output (if any) and attaches `ring` to it, starts TimeSyncServer, then
-///    HostServer(ring:serviceName:sessionID:timePort:). Publishes an empty timeline.
+///    HostServer(ring:serviceName:sessionID:timePort:identity:pairingBudget:). Publishes an empty
+///    timeline.
 ///  - stop() / setSource(): the outgoing source's audio ends at now + commandDelayNs at the latest,
 ///    with the renderer's edge fade on every device. stop() lets that end play out (blocking for at
 ///    most `maxStopWaitNs`, and only while something is still scheduled and someone listens) before
@@ -32,16 +33,27 @@ public protocol HostSource: AnyObject {
 ///    contiguous across segments and sources.
 ///  - "Also play on this Mac" off sets `output.playbackSuppressed` (never the user's `muted`).
 public final class HostEngine {
-    public init(serviceName: String = DeviceIdentity.name, output: OutputEngine?, tcpPort: UInt16 = AppConstants.tcpPort) {
+    /// `identity`: the Host's key for every Speaker handshake (the app passes its stored key; the
+    /// default lasts for this engine only). `pairingBudget`: handed to every server this engine
+    /// starts, so a restart doesn't refill it (the app passes one it keeps across engines).
+    public init(serviceName: String = DeviceIdentity.name, output: OutputEngine?, tcpPort: UInt16 = AppConstants.tcpPort,
+                identity: IdentityKey = IdentityKey.generate(), pairingBudget: PairingBudget = PairingBudget()) {
         self.serviceName = serviceName
         self.output = output
         self.tcpPort = tcpPort
+        self.identity = identity
+        self.pairingBudget = pairingBudget
+        identityFingerprint = identity.fingerprint
         queue.setSpecific(key: queueKey, value: ())
     }
 
     public let serviceName: String
     public let output: OutputEngine?
     public let tcpPort: UInt16
+    /// KeyFingerprint of the Host's key (see HostServer.identityFingerprint). Thread-safe.
+    public let identityFingerprint: String
+    /// See HostServer: what pairing exchanges spend, across this engine's servers.
+    let pairingBudget: PairingBudget
     public let queue = DispatchQueue(label: "MacAudioSync.HostEngine", qos: .userInitiated)
     public let ring = RingBuffer()
     public let sessionID = UUID().uuidString
@@ -65,36 +77,36 @@ public final class HostEngine {
             server?.requiresApproval = newValue
         }
     }
-    /// See HostServer.approvedDeviceIDs. Thread-safe.
-    public var approvedDeviceIDs: Set<String> {
+    /// See HostServer.approvedKeys. Thread-safe.
+    public var approvedKeys: Set<String> {
         get {
-            let (server, stored) = locked { (snapshot.server, snapshot.approvedDeviceIDs) }
-            return server?.approvedDeviceIDs ?? stored
+            let (server, stored) = locked { (snapshot.server, snapshot.approvedKeys) }
+            return server?.approvedKeys ?? stored
         }
         set {
             let server = locked { () -> HostServer? in
-                snapshot.approvedDeviceIDs = newValue
+                snapshot.approvedKeys = newValue
                 return snapshot.server
             }
-            server?.approvedDeviceIDs = newValue
+            server?.approvedKeys = newValue
         }
     }
     /// Main queue, whenever the server's pending list changes (and `[]` on stop()).
     public var onPendingChanged: (([PendingSpeaker]) -> Void)?
     /// Thread-safe snapshot (empty while not running).
     public var pendingSpeakers: [PendingSpeaker] { currentServer?.pendingSpeakers ?? [] }
-    /// Admits a pending Speaker and remembers its deviceID (remembered only, while not running).
-    /// Thread-safe.
-    public func approve(deviceID: String) {
+    /// Admits the held Speakers with this key and remembers it (remembered only, while not
+    /// running). Thread-safe.
+    public func approve(fingerprint: String) {
         let server = locked { () -> HostServer? in
-            if snapshot.server == nil { snapshot.approvedDeviceIDs.insert(deviceID) }
+            if snapshot.server == nil { snapshot.approvedKeys.insert(fingerprint) }
             return snapshot.server
         }
-        server?.approve(deviceID: deviceID)
+        server?.approve(fingerprint: fingerprint)
     }
-    /// Rejects a pending Speaker. Thread-safe.
-    public func deny(deviceID: String) {
-        currentServer?.deny(deviceID: deviceID)
+    /// Rejects the held Speakers with this key. Thread-safe.
+    public func deny(fingerprint: String) {
+        currentServer?.deny(fingerprint: fingerprint)
     }
     /// See HostServer.advertisedName (nil while not running). Thread-safe.
     public var advertisedName: String? { currentServer?.advertisedName }
@@ -127,9 +139,11 @@ public final class HostEngine {
         var running = false
         var server: HostServer?
         var requiresApproval = false
-        var approvedDeviceIDs: Set<String> = []
+        var approvedKeys: Set<String> = []
     }
 
+    /// The Host's static key, handed to each HostServer (immutable).
+    private let identity: IdentityKey
     private let queueKey = DispatchSpecificKey<Void>()
     private let lock = NSLock()
     private var snapshot = Snapshot()
@@ -161,13 +175,14 @@ public final class HostEngine {
             }
             let timeServer = TimeSyncServer()
             let server: HostServer
-            let applied = locked { (snapshot.requiresApproval, snapshot.approvedDeviceIDs) }
+            let applied = locked { (snapshot.requiresApproval, snapshot.approvedKeys) }
             do {
                 let timePort = try timeServer.start()
-                server = HostServer(ring: ring, serviceName: serviceName, sessionID: sessionID, timePort: timePort)
+                server = HostServer(ring: ring, serviceName: serviceName, sessionID: sessionID, timePort: timePort,
+                                    identity: identity, pairingBudget: pairingBudget)
                 server.advertisesService = advertisesService
                 server.requiresApproval = applied.0
-                server.approvedDeviceIDs = applied.1
+                server.approvedKeys = applied.1
                 server.onSpeakersChanged = { [weak self, weak server] speakers in
                     guard let self, let server else { return }
                     self.speakersChanged(speakers, from: server)
@@ -188,11 +203,11 @@ public final class HostEngine {
             let (nowPlaying, latest) = locked { () -> (NowPlayingMsg, (Bool, Set<String>)) in
                 snapshot.running = true
                 snapshot.server = server
-                return (snapshot.nowPlaying, (snapshot.requiresApproval, snapshot.approvedDeviceIDs))
+                return (snapshot.nowPlaying, (snapshot.requiresApproval, snapshot.approvedKeys))
             }
             // A setter that ran while the server was being created only updated the stored value.
             if latest.0 != applied.0 { server.requiresApproval = latest.0 }
-            if latest.1 != applied.1 { server.approvedDeviceIDs = latest.1 }
+            if latest.1 != applied.1 { server.approvedKeys = latest.1 }
             applyPlaybackSuppression()
             server.updateNowPlaying(nowPlaying)
             timelineChanged()
@@ -224,8 +239,8 @@ public final class HostEngine {
             let stoppedServer = server
             if let stoppedServer {
                 // Keep the Speakers approved during this session (approve() went to the server).
-                let approved = stoppedServer.approvedDeviceIDs
-                locked { snapshot.approvedDeviceIDs.formUnion(approved) }
+                let approved = stoppedServer.approvedKeys
+                locked { snapshot.approvedKeys.formUnion(approved) }
             }
             server?.stop()
             timeServer?.stop()

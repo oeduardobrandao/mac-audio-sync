@@ -554,37 +554,86 @@ final class HostEngineTests: XCTestCase {
     // MARK: Approval passthrough
 
     func testApprovalSettingsReachTheServerAndSurviveStop() throws {
+        let keyA = IdentityKey.generate().fingerprint
+        let keyB = IdentityKey.generate().fingerprint
+        let keyC = IdentityKey.generate().fingerprint
         let engine = HostEngine(serviceName: "HostEngineTests", output: nil, tcpPort: 0)
         engine.advertisesService = false
         engine.requiresApproval = true
-        engine.approvedDeviceIDs = ["mac-a"]
+        engine.approvedKeys = [keyA]
         XCTAssertTrue(engine.requiresApproval)
-        XCTAssertEqual(engine.approvedDeviceIDs, ["mac-a"])
+        XCTAssertEqual(engine.approvedKeys, [keyA])
         XCTAssertTrue(engine.pendingSpeakers.isEmpty)
         XCTAssertNil(engine.advertisedName)
 
         try engine.start()
         let server = try XCTUnwrap(engine.currentServer)
         XCTAssertTrue(server.requiresApproval, "applied when the server is created")
-        XCTAssertEqual(server.approvedDeviceIDs, ["mac-a"])
-        engine.approvedDeviceIDs = ["mac-a", "mac-b"]
-        XCTAssertEqual(server.approvedDeviceIDs, ["mac-a", "mac-b"])
+        XCTAssertEqual(server.approvedKeys, [keyA])
+        engine.approvedKeys = [keyA, keyB]
+        XCTAssertEqual(server.approvedKeys, [keyA, keyB])
         engine.requiresApproval = false
         XCTAssertFalse(server.requiresApproval)
         engine.requiresApproval = true
 
         engine.stop()
         XCTAssertTrue(engine.requiresApproval)
-        XCTAssertEqual(engine.approvedDeviceIDs, ["mac-a", "mac-b"])
-        engine.approve(deviceID: "mac-c")  // not running: remembered
-        XCTAssertTrue(engine.approvedDeviceIDs.contains("mac-c"))
+        XCTAssertEqual(engine.approvedKeys, [keyA, keyB])
+        engine.approve(fingerprint: keyC)  // not running: remembered
+        XCTAssertTrue(engine.approvedKeys.contains(keyC))
+
+        // Remembered keys reach the next server too.
+        try engine.start()
+        defer { engine.stop() }
+        XCTAssertEqual(try XCTUnwrap(engine.currentServer).approvedKeys, [keyA, keyB, keyC])
+    }
+
+    func testEveryServerSpendsTheSamePairingBudget() throws {
+        let budget = PairingBudget()
+        let engine = HostEngine(serviceName: "HostEngineTests", output: nil, tcpPort: 0, pairingBudget: budget)
+        engine.advertisesService = false
+        try engine.start()
+        XCTAssertTrue(try XCTUnwrap(engine.currentServer).pairingBudget === budget)
+        engine.stop()
+        try engine.start()
+        defer { engine.stop() }
+        XCTAssertTrue(try XCTUnwrap(engine.currentServer).pairingBudget === budget, "a restart doesn't refill it")
+        XCTAssertFalse(makeEngine().pairingBudget === budget, "without one, an engine has its own")
+    }
+
+    func testApprovalMadeWhileRunningSurvivesStop() throws {
+        let engine = try makeRunningEngine(output: nil)
+        let key = IdentityKey.generate().fingerprint
+        engine.approve(fingerprint: key)
+        XCTAssertEqual(try XCTUnwrap(engine.currentServer).approvedKeys, [key])
+        engine.stop()
+        XCTAssertEqual(engine.approvedKeys, [key], "approve() went to the server; stop() keeps it")
+        engine.deny(fingerprint: key)  // not running: nothing to deny, nothing forgotten
+        XCTAssertEqual(engine.approvedKeys, [key])
+    }
+
+    func testIdentityIsTheServersKey() throws {
+        let key = IdentityKey.generate()
+        let engine = HostEngine(serviceName: "HostEngineTests", output: nil, tcpPort: 0, identity: key)
+        engine.advertisesService = false
+        XCTAssertEqual(engine.identityFingerprint, key.fingerprint)
+        try engine.start()
+        defer { engine.stop() }
+        XCTAssertEqual(try XCTUnwrap(engine.currentServer).identityFingerprint, key.fingerprint)
+
+        // Without one, every engine gets its own fresh key.
+        let a = makeEngine()
+        let b = makeEngine()
+        XCTAssertTrue(KeyFingerprint.isValid(a.identityFingerprint))
+        XCTAssertNotEqual(a.identityFingerprint, b.identityFingerprint)
     }
 
     func testPendingChangesAreForwardedOnMain() throws {
         let engine = try makeRunningEngine(output: nil)
         defer { engine.stop() }
         let server = try XCTUnwrap(engine.currentServer)
-        let pending = [PendingSpeaker(id: "mac-z", name: "Kitchen", address: "10.0.0.9")]
+        let pending = [PendingSpeaker(fingerprint: IdentityKey.generate().fingerprint, name: "Kitchen",
+                                      address: "10.0.0.9", code: "123 456")]
         let forwarded = expectation(description: "onPendingChanged on main")
         engine.onPendingChanged = { list in
             XCTAssertTrue(Thread.isMainThread)

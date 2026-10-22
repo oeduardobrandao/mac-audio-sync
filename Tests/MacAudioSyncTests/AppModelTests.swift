@@ -2,8 +2,9 @@ import CoreAudio
 import XCTest
 @testable import MacAudioSyncKit
 
-/// AppModel with a virtual output (no sound) and an ephemeral host port. Models stay in the Host
-/// role: the Speaker role starts a Bonjour browse.
+/// AppModel with a virtual output (no sound), an ephemeral host port and a key that never touches
+/// the keychain. Models start in the Host role; the tests that switch to the Speaker role turn its
+/// Bonjour browse off first.
 @MainActor
 final class AppModelTests: XCTestCase {
     private var models: [AppModel] = []
@@ -27,12 +28,29 @@ final class AppModelTests: XCTestCase {
         return UserDefaults(suiteName: suite)!
     }
 
-    private func makeModel(_ defaults: UserDefaults? = nil) -> AppModel {
+    private func makeModel(_ defaults: UserDefaults? = nil,
+                           identityStore: IdentityStore = EphemeralIdentityStore()) -> AppModel {
         let model = AppModel(defaults: defaults ?? freshDefaults(), outputBackend: .virtual(wavURL: nil),
-                             hostTCPPort: 0, hostServiceName: "AppModelTests \(UUID().uuidString.prefix(8))")
+                             hostTCPPort: 0, hostServiceName: "AppModelTests \(UUID().uuidString.prefix(8))",
+                             identityStore: identityStore)
         model.advertisesHost = false
+        model.browsesForHosts = false
         models.append(model)
         return model
+    }
+
+    /// A model in the Speaker role (no Bonjour browse).
+    private func makeSpeakerModel() -> AppModel {
+        let model = makeModel()
+        model.role = .speaker
+        return model
+    }
+
+    /// What the Host's user does: the row is listed (as the engine would publish it), then allowed.
+    /// allow() only acts on a row that is listed with the same code.
+    private func allowListed(_ model: AppModel, _ speaker: PendingSpeaker) {
+        model.pendingChanged(model.pendingSpeakers + [speaker])
+        model.allow(speaker)
     }
 
     /// Spins the main run loop until `condition` holds (main-queue callbacks need it).
@@ -69,6 +87,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(model.isStopping)
         let second = try XCTUnwrap(model.hostEngine)
         XCTAssertFalse(first === second)
+        XCTAssertTrue(first.pairingBudget === second.pairingBudget, "a restart doesn't refill the pairing budget")
         waitUntil("the clicks source") { model.activeSource == .clicks }
     }
 
@@ -193,40 +212,202 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.activeSource, .clicks)
     }
 
-    // MARK: Approval
+    // MARK: Approval (pairing)
 
-    func testApprovalSettingsPersistAndCanBeForgotten() throws {
+    func testPairedSpeakersPersistByFingerprintAndCanBeForgotten() throws {
         let defaults = freshDefaults()
         let model = makeModel(defaults)
         XCTAssertTrue(model.requireApproval, "asking is the default")
-        XCTAssertTrue(model.approvedSpeakers.isEmpty)
+        XCTAssertTrue(model.pairedSpeakers.isEmpty)
 
+        let kitchen = IdentityKey.generate().fingerprint
+        let desk = IdentityKey.generate().fingerprint
+        let den = IdentityKey.generate().fingerprint
         model.requireApproval = false
-        model.allow(PendingSpeaker(id: "dev-1", name: "Kitchen", address: "10.0.0.2"))
-        model.allow(PendingSpeaker(id: "dev-2", name: "Desk", address: "10.0.0.3"))
-        XCTAssertEqual(model.approvedSpeakers, ["dev-1": "Kitchen", "dev-2": "Desk"])
+        allowListed(model, PendingSpeaker(fingerprint: kitchen, name: "Kitchen", address: "10.0.0.2", code: "111 111"))
+        allowListed(model, PendingSpeaker(fingerprint: desk, name: "Desk", address: "10.0.0.3", code: "222 222"))
+        XCTAssertEqual(model.pairedSpeakers, [kitchen: "Kitchen", desk: "Desk"])
+        XCTAssertEqual(defaults.dictionary(forKey: "pairedSpeakers") as? [String: String],
+                       [kitchen: "Kitchen", desk: "Desk"])
 
         let reopened = makeModel(defaults)
         XCTAssertFalse(reopened.requireApproval)
-        XCTAssertEqual(reopened.approvedSpeakers, ["dev-1": "Kitchen", "dev-2": "Desk"])
+        XCTAssertEqual(reopened.pairedSpeakers, [kitchen: "Kitchen", desk: "Desk"])
 
         // The engine gets both before it starts, and follows later changes.
         reopened.startHosting()
         let engine = try XCTUnwrap(reopened.hostEngine)
         XCTAssertFalse(engine.requiresApproval)
-        XCTAssertEqual(engine.approvedDeviceIDs, ["dev-1", "dev-2"])
+        XCTAssertEqual(engine.approvedKeys, [kitchen, desk])
         reopened.requireApproval = true
         XCTAssertTrue(engine.requiresApproval)
 
-        reopened.forgetApprovedSpeaker(id: "dev-1")
-        XCTAssertEqual(reopened.approvedSpeakers, ["dev-2": "Desk"])
-        XCTAssertEqual(engine.approvedDeviceIDs, ["dev-2"])
-        reopened.allow(PendingSpeaker(id: "dev-3", name: "Den", address: "10.0.0.4"))
-        XCTAssertEqual(engine.approvedDeviceIDs, ["dev-2", "dev-3"])
-        reopened.forgetAllApprovedSpeakers()
-        XCTAssertTrue(reopened.approvedSpeakers.isEmpty)
-        XCTAssertEqual(engine.approvedDeviceIDs, [])
-        XCTAssertTrue(makeModel(defaults).approvedSpeakers.isEmpty)
+        reopened.forgetPairedSpeaker(fingerprint: kitchen)
+        XCTAssertEqual(reopened.pairedSpeakers, [desk: "Desk"])
+        XCTAssertEqual(engine.approvedKeys, [desk])
+        allowListed(reopened, PendingSpeaker(fingerprint: den, name: "Den", address: "10.0.0.4", code: "333 333"))
+        XCTAssertEqual(engine.approvedKeys, [desk, den])
+        reopened.forgetAllPairedSpeakers()
+        XCTAssertTrue(reopened.pairedSpeakers.isEmpty)
+        XCTAssertEqual(engine.approvedKeys, [])
+        XCTAssertTrue(makeModel(defaults).pairedSpeakers.isEmpty)
+    }
+
+    func testOldDeviceIDApprovalsAreRemovedNotMigrated() {
+        let defaults = freshDefaults()
+        let paired = IdentityKey.generate().fingerprint
+        // What the consent-only version stored: self-reported device IDs, which anyone could copy.
+        defaults.set(["9F2C-device-id": "Kitchen"], forKey: "approvedSpeakers")
+        defaults.set([paired: "Desk", "not-a-fingerprint": "Garage", paired.uppercased(): "Shouty"],
+                     forKey: "pairedSpeakers")
+
+        let model = makeModel(defaults)
+        XCTAssertNil(defaults.object(forKey: "approvedSpeakers"), "the old key is removed on load")
+        XCTAssertEqual(model.pairedSpeakers, [paired: "Desk"], "only real key fingerprints are kept")
+
+        model.startHosting()
+        XCTAssertEqual(model.hostEngine?.approvedKeys, [paired])
+    }
+
+    func testIdentityIsLoadedOnceAndOnlyWhenFirstNeeded() throws {
+        let store = CountingIdentityStore()
+        let model = makeModel(identityStore: store)
+        XCTAssertEqual(store.loads, 0, "never in init: the keychain may ask the user first")
+        XCTAssertNil(model.identityFingerprint)
+        XCTAssertNil(model.shortIdentityFingerprint)
+
+        // Entering the Speaker role doesn't need the key yet; only connecting does.
+        model.role = .speaker
+        XCTAssertEqual(store.loads, 0)
+        XCTAssertNil(model.session, "the session comes with the first connection")
+        model.role = .host
+        XCTAssertEqual(store.loads, 0)
+
+        model.startHosting()
+        XCTAssertEqual(store.loads, 1)
+        let engine = try XCTUnwrap(model.hostEngine)
+        XCTAssertEqual(engine.identityFingerprint, store.key.fingerprint)
+        XCTAssertEqual(model.identityFingerprint, store.key.fingerprint)
+        XCTAssertEqual(model.shortIdentityFingerprint, KeyFingerprint.short(store.key.fingerprint))
+
+        model.stopHosting()
+        model.startHosting()
+        waitUntil("the restarted Host") { model.isHosting }
+        XCTAssertEqual(store.loads, 1, "loaded once per launch")
+        XCTAssertEqual(model.hostEngine?.identityFingerprint, store.key.fingerprint)
+
+        // Connecting as a Speaker uses the same key.
+        model.role = .speaker
+        model.manualAddress = "127.0.0.1:9"
+        model.connectManually()
+        let session = try XCTUnwrap(model.session)
+        XCTAssertEqual(session.identity.fingerprint, store.key.fingerprint)
+        XCTAssertEqual(store.loads, 1)
+        model.disconnect()
+    }
+
+    func testPairingWithACodeOnBothScreensThenAllowAndDeny() throws {
+        let host = makeModel()
+        host.selectedSource = .clicks
+        host.startHosting()
+        waitUntil("the listening port") { host.listeningPort != nil }
+        let address = "127.0.0.1:\(try XCTUnwrap(host.listeningPort))"
+
+        // A new Mac: held, with the same code on both screens.
+        let speaker = makeSpeakerModel()
+        speaker.manualAddress = address
+        speaker.connectManually()
+        waitUntil("the Host to hold the Speaker") { !host.pendingSpeakers.isEmpty }
+        waitUntil("the Speaker's code") { speaker.speakerStatus.pairingCode != nil }
+        let pending = try XCTUnwrap(host.pendingSpeakers.first)
+        XCTAssertEqual(pending.fingerprint, speaker.identityFingerprint, "held by the key the handshake proved")
+        XCTAssertTrue(speaker.speakerStatus.awaitingApproval)
+        XCTAssertEqual(speaker.speakerStatus.pairingCode, pending.code)
+        XCTAssertEqual(pending.code.count, 7, pending.code)
+        waitUntil("the Host key on the Speaker") { speaker.speakerStatus.hostFingerprint != nil }
+        XCTAssertEqual(speaker.speakerStatus.hostFingerprint, host.identityFingerprint)
+
+        // A confirmation naming another code (the row changed since) does nothing at all.
+        let digit = pending.code.first == "1" ? "2" : "1"
+        host.allow(PendingSpeaker(fingerprint: pending.fingerprint, name: pending.name, address: pending.address,
+                                  code: digit + pending.code.dropFirst()))
+        XCTAssertTrue(host.pairedSpeakers.isEmpty)
+        XCTAssertEqual(host.hostEngine?.approvedKeys, [])
+        XCTAssertEqual(host.pendingSpeakers, [pending])
+
+        // Allow pairs it: remembered by key, and it plays.
+        host.allow(pending)
+        XCTAssertEqual(host.pairedSpeakers, [pending.fingerprint: pending.name])
+        waitUntil("the Speaker to join") { host.speakers.map(\.fingerprint) == [pending.fingerprint] }
+        waitUntil("the Speaker's session") { speaker.speakerStatus.hostName != nil }
+        XCTAssertFalse(speaker.speakerStatus.awaitingApproval)
+        XCTAssertNil(speaker.speakerStatus.pairingCode, "the code is gone once the Host has accepted")
+        XCTAssertNil(speaker.declinedBy)
+
+        // Another Mac is denied: an authenticated decline, so it stops for good.
+        let other = makeSpeakerModel()
+        other.manualAddress = address
+        other.connectManually()
+        let otherKey = try XCTUnwrap(other.identityFingerprint)
+        XCTAssertNotEqual(otherKey, pending.fingerprint)
+        waitUntil("the second Speaker to be held") { host.pendingSpeakers.map(\.fingerprint) == [otherKey] }
+        let denied = try XCTUnwrap(host.pendingSpeakers.first)
+        waitUntil("the second Speaker's code") { other.speakerStatus.pairingCode == denied.code }
+        host.deny(denied)
+        waitUntil("the decline") { other.declinedBy != nil }
+        XCTAssertEqual(other.declinedBy, address)
+        XCTAssertNil(other.connectedHost)
+        XCTAssertEqual(host.pairedSpeakers.count, 1, "deny remembers nothing")
+    }
+
+    func testAllowOnlyActsOnTheCodeStillListed() {
+        let model = makeModel()
+        let key = IdentityKey.generate().fingerprint
+        let confirmed = PendingSpeaker(fingerprint: key, name: "Kitchen", address: "10.0.0.2", code: "111 111")
+        model.pendingChanged([confirmed])
+        // The Speaker reconnected while the confirmation was up: same key, a code nobody compared.
+        let fresh = PendingSpeaker(fingerprint: key, name: "Kitchen", address: "10.0.0.2", code: "222 222")
+        model.pendingChanged([fresh])
+        model.allow(confirmed)
+        XCTAssertTrue(model.pairedSpeakers.isEmpty)
+        XCTAssertEqual(model.pendingSpeakers, [fresh], "the row stays, with its new code")
+
+        // A row that is gone: nothing either.
+        model.allow(PendingSpeaker(fingerprint: IdentityKey.generate().fingerprint, name: "Gone", address: "10.0.0.9",
+                                   code: "222 222"))
+        XCTAssertTrue(model.pairedSpeakers.isEmpty)
+
+        // The code on screen now.
+        model.allow(fresh)
+        XCTAssertEqual(model.pairedSpeakers, [key: "Kitchen"])
+        XCTAssertTrue(model.pendingSpeakers.isEmpty)
+    }
+
+    func testSpeakerThatStopsWaitingShowsAConnectionError() throws {
+        let model = makeSpeakerModel()
+        model.manualAddress = "127.0.0.1:9"
+        model.connectManually()
+        XCTAssertNotNil(model.connectedHost)
+
+        // A failure the session keeps retrying is no error.
+        model.speakerStatusChanged(SpeakerStatus(connection: .failed("Connection refused")))
+        XCTAssertNil(model.lastError)
+        XCTAssertNotNil(model.connectedHost)
+
+        // One it gave up on is, and it ends the connection; it isn't a decline.
+        let reason = SpeakerSession.notAcceptedInTimeReason(host: "127.0.0.1", timeout: 600)
+        var gaveUp = SpeakerStatus(connection: .failed(reason))
+        gaveUp.stoppedRetrying = true
+        model.speakerStatusChanged(gaveUp)
+        XCTAssertEqual(model.lastError, reason)
+        XCTAssertNil(model.connectedHost)
+        XCTAssertNil(model.declinedBy)
+
+        // Connect again starts fresh.
+        model.connectManually()
+        XCTAssertNil(model.lastError)
+        XCTAssertNotNil(model.connectedHost)
+        model.disconnect()
     }
 
     func testReachabilityIsPublishedWhileHosting() {
@@ -245,10 +426,16 @@ final class AppModelTests: XCTestCase {
     }
 
     func testDeclinedReasonIsRecognized() {
-        XCTAssertTrue(AppModel.isDeclined("Studio declined this Mac"))
-        XCTAssertTrue(AppModel.isDeclined("Host ended the session: not accepted"))
+        XCTAssertTrue(AppModel.isDeclined(SpeakerSession.declinedReason(host: "Studio")))
+        XCTAssertTrue(AppModel.isDeclined("192.168.1.5 declined this Mac"))
         XCTAssertFalse(AppModel.isDeclined("Host ended the session: host stopped"))
         XCTAssertFalse(AppModel.isDeclined("Connection closed"))
+        // Text alone never counts: only SpeakerSession's wording for a sealed bye("not accepted").
+        XCTAssertFalse(AppModel.isDeclined("Host ended the session: not accepted"))
+        XCTAssertFalse(AppModel.isDeclined("refused by host"))
+        XCTAssertFalse(AppModel.isDeclined("refused by host: Studio declined this Mac"))
+        XCTAssertFalse(AppModel.isDeclined(SpeakerClient.refusal("not accepted")))
+        XCTAssertFalse(AppModel.isDeclined(SpeakerClient.refusal("Studio declined this Mac")))
     }
 }
 
@@ -337,6 +524,12 @@ final class SpeakerHealthTests: XCTestCase {
                                     hasDropouts: false)
         XCTAssertEqual(waiting.text, "Waiting for Studio to accept this Mac…")
         XCTAssertEqual(waiting.health, .warning)
+        s.pairingCode = "123 456"
+        let withCode = StatusSummary(speaker: s, hostName: "Studio", connectionRequested: true, declinedBy: nil,
+                                     hasDropouts: false)
+        // The code before the Host's name, which is network text: the line is cut at its end, so a
+        // name can't push the real code out of sight or put a fake one in front of it.
+        XCTAssertEqual(withCode.text, "Code 123 456 · waiting for Studio to accept this Mac…")
 
         let declined = StatusSummary(speaker: SpeakerStatus(), hostName: "host", connectionRequested: false,
                                      declinedBy: "Studio", hasDropouts: false)
@@ -360,6 +553,43 @@ final class SpeakerHealthTests: XCTestCase {
                                   hasDropouts: false)
         XCTAssertEqual(ready.text, "Connected to Studio · ready")
         XCTAssertNotEqual(ready.health, .good)
+
+        let lost = StatusSummary(speaker: SpeakerStatus(connection: .failed("timeout")), hostName: "Studio",
+                                 connectionRequested: true, declinedBy: nil, hasDropouts: false)
+        XCTAssertEqual(lost.text, "Connection lost: timeout · retrying")
+        // Given up: no "retrying" that won't happen.
+        var stopped = SpeakerStatus(connection: .failed("Pairing with Studio was interrupted too often."))
+        stopped.stoppedRetrying = true
+        let gaveUp = StatusSummary(speaker: stopped, hostName: "Studio", connectionRequested: true, declinedBy: nil,
+                                   hasDropouts: false)
+        XCTAssertEqual(gaveUp.text, "Pairing with Studio was interrupted too often.")
+        XCTAssertEqual(gaveUp.health, .bad)
+    }
+}
+
+/// Wording that depends on the setting or the role, and what VoiceOver reads.
+final class ApprovalTextTests: XCTestCase {
+    func testPairingCodeIsSpokenDigitByDigit() {
+        XCTAssertEqual(PairingCodeText.spokenLabel("041 074"), "Pairing code 0 4 1, 0 7 4")
+        XCTAssertEqual(PairingCodeText.spokenLabel("900 001"), "Pairing code 9 0 0, 0 0 1")
+    }
+
+    func testAllowedMacsNeverClaimAskingWhileItIsOff() {
+        XCTAssertEqual(AllowedMacsView.summary(count: 1, asking: true), "1 Mac is allowed to connect without asking")
+        XCTAssertEqual(AllowedMacsView.summary(count: 3, asking: true), "3 Macs are allowed to connect without asking")
+        XCTAssertEqual(AllowedMacsView.summary(count: 3, asking: false),
+                       "3 Macs are remembered; with asking on they connect without a code")
+        XCTAssertEqual(AllowedMacsView.summary(count: 1, asking: false),
+                       "1 Mac is remembered; with asking on it connects without a code")
+        for text in [AllowedMacsView.forgetHelp(asking: false), AllowedMacsView.footer(asking: false)] {
+            XCTAssertTrue(text.hasPrefix("With asking on"), text)
+        }
+        XCTAssertEqual(AllowedMacsView.forgetHelp(asking: true), "Ask again the next time this Mac connects")
+    }
+
+    func testIdentityFooterHelpFollowsTheRole() {
+        XCTAssertEqual(IdentityFooter.help(for: .host), "Speakers show this as “Host key”; compare it if in doubt.")
+        XCTAssertEqual(IdentityFooter.help(for: .speaker), "Hosts recognise this Mac by its key, not its name.")
     }
 }
 
@@ -423,6 +653,19 @@ final class LocalAddressesTests: XCTestCase {
         XCTAssertEqual(HostReachability.text(port: 52740, endpoints: ["192.168.1.20:52740", "10.0.0.7:52740"]),
                        "Speakers can connect to 192.168.1.20:52740 (or 10.0.0.7:52740)")
         XCTAssertTrue(HostReachability.text(port: 52740, endpoints: []).contains("No network"))
+    }
+}
+
+// MARK: - Identity stub
+
+/// Hands out one fixed key and counts how often it was asked (on the main actor).
+private final class CountingIdentityStore: IdentityStore {
+    let key = IdentityKey.generate()
+    private(set) var loads = 0
+
+    func loadIdentity() -> IdentityKey {
+        loads += 1
+        return key
     }
 }
 

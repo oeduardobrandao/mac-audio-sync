@@ -205,6 +205,48 @@ final class CLIParsingTests: XCTestCase {
         }
     }
 
+    func testUsageExplainsKeysAndPairing() {
+        let usage = CommandLineMode.usage
+        // Headless hosts admit every Speaker; headless Speakers print the code an app Host asks for.
+        XCTAssertTrue(usage.contains("without asking"), usage)
+        XCTAssertTrue(usage.contains("pairing code"), usage)
+        XCTAssertTrue(usage.contains("new key for every run"), usage)
+        // An app Host asks again each run, and keeps the keys it allowed until they are forgotten.
+        XCTAssertTrue(usage.contains("asks again on every run"), usage)
+        XCTAssertTrue(usage.contains("Allowed Macs list until forgotten"), usage)
+        XCTAssertFalse(usage.localizedCaseInsensitiveContains("device ID"), usage)
+        XCTAssertFalse(usage.contains("deviceID"), usage)
+    }
+
+    func testHeadlessSpeakerSaysWhenAPrintedCodeStopsCounting() {
+        var held = SpeakerStatus(connection: .connected)
+        held.awaitingApproval = true
+        held.pairingCode = "123 456"
+        let shown = "waiting for the Host to accept this Mac · pairing code 123 456: allow it there only if it "
+            + "shows the same code"
+        let withdrawn = "pairing code 123 456 is no longer valid: don't allow it on the Host"
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: nil, status: held), [shown])
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: "123 456", status: held), [], "printed once")
+
+        // The connection went (a retry follows) or the session gave up: the Host may still list it.
+        let lost = SpeakerStatus(connection: .failed("timeout"))
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: "123 456", status: lost), [withdrawn])
+        var gaveUp = SpeakerStatus(connection: .failed("Pairing with Studio was interrupted too often."))
+        gaveUp.stoppedRetrying = true
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: "123 456", status: gaveUp), [withdrawn])
+
+        // Straight to another code: the old one goes first.
+        var next = held
+        next.pairingCode = "654 321"
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: "123 456", status: next),
+                       [withdrawn, "waiting for the Host to accept this Mac · pairing code 654 321: allow it there "
+                            + "only if it shows the same code"])
+
+        // Accepted: the code did its job.
+        let admitted = SpeakerStatus(connection: .connected, hostName: "Studio")
+        XCTAssertEqual(CommandLineMode.pairingCodeLines(previous: "123 456", status: admitted), [])
+    }
+
     // MARK: --files validation
 
     func testCheckFilesReportsEveryUnplayableArgument() throws {
