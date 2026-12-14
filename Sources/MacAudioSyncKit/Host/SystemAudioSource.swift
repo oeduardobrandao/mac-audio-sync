@@ -922,7 +922,7 @@ private final class TapCapture: TapCaptureSession {
         description.isMixdown = true
         description.isMono = false
         description.uuid = UUID()
-        description.name = "Mac Audio Sync"
+        description.name = "Speaker Sync"
         description.isPrivate = true
         // Left alone, those apps would sound here immediately while every Speaker plays the same
         // audio `latency` later. Muting the originals and playing the captured stream through our
@@ -943,7 +943,7 @@ private final class TapCapture: TapCaptureSession {
         let outputIsAggregate = SystemAudioHAL.transportType(device) == kAudioDeviceTransportTypeAggregate
 
         let aggregateDescription: [String: Any] = [
-            kAudioAggregateDeviceNameKey: "Mac Audio Sync Capture",
+            kAudioAggregateDeviceNameKey: "Speaker Sync Capture",
             kAudioAggregateDeviceUIDKey: UUID().uuidString,
             kAudioAggregateDeviceMainSubDeviceKey: outputUID,
             kAudioAggregateDeviceIsPrivateKey: true,

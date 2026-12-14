@@ -1,4 +1,4 @@
-# Mac Audio Sync
+# Speaker Sync
 
 Play the same music on two (or more) Macs at the same time, in sync, so they work as one
 speaker system. Put one MacBook on **Left** and the other on **Right** and you have a stereo pair.
@@ -35,6 +35,32 @@ Run the tests:
 ```bash
 swift test
 ```
+
+## Mac App Store build
+
+The App Store edition is listed as **SpeakerSync** (shown as "Speaker Sync" on the Mac) (bundle ID `com.oeduardobrandao.speakersync`,
+team 44NSTUX8J9). It's sandboxed (network client/server, user-selected files read-only) and
+universal (Apple silicon + Intel). `make app` stays the unsandboxed development build.
+
+It needs [XcodeGen](https://github.com/yonaskolb/XcodeGen) and an Apple account signed in at
+Xcode › Settings › Accounts, which lets Xcode create the distribution certificates and profile.
+
+```bash
+make appstore-archive   # build/SpeakerSync.xcarchive, from AppStore/project.yml
+open build/SpeakerSync.xcarchive
+```
+
+In the Organizer: **Distribute App › App Store Connect**, which signs with the team's
+cloud-managed distribution certificate and uploads. `make appstore-upload` does the same from the
+command line, but only if `xcodebuild` sees the Xcode account (with Xcode 27 it reports "No
+Accounts", so use the Organizer).
+
+Before each upload, raise `CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` for a new version)
+in `AppStore/project.yml`. The app record has to exist in App Store Connect first.
+
+The sandboxed app keeps its settings in its own container, so trim and other settings start over.
+On a Mac that ran the development build, macOS may ask once whether Speaker Sync may use the
+existing key in the keychain (click Always Allow).
 
 ## Put it on the second Mac
 

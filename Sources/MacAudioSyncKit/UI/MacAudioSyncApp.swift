@@ -13,7 +13,7 @@ public struct MacAudioSyncApp: App {
     }
 
     public var body: some Scene {
-        WindowGroup("Mac Audio Sync") {
+        WindowGroup("Speaker Sync") {
             ContentView()
                 .environmentObject(model)
                 .frame(minWidth: 520, minHeight: 600)

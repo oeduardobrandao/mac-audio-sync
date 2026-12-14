@@ -191,7 +191,7 @@ public struct KeychainIdentityStore: IdentityStore {
     private func addToKeychain(_ key: IdentityKey) -> Bool {
         var query = baseQuery()
         query[kSecValueData as String] = key.privateKey.rawRepresentation
-        query[kSecAttrLabel as String] = "Mac Audio Sync device key"
+        query[kSecAttrLabel as String] = "Speaker Sync device key"
         let status = SecItemAdd(query as CFDictionary, nil)
         if status != errSecSuccess {
             Self.log.error("keychain add failed (\(status, privacy: .public))")

@@ -57,7 +57,7 @@ public enum CommandLineMode {
     static let modeFlags: Set<String> = ["--host", "--speaker", "--clock-server", "--clock-client", "--analyze", "--help", "-h"]
 
     static let usage = """
-    Mac Audio Sync \(AppConstants.appVersion) — play the same audio on several Macs in sync.
+    Speaker Sync \(AppConstants.appVersion) — play the same audio on several Macs in sync.
     Without any of the mode flags below the app opens its window.
 
     USAGE

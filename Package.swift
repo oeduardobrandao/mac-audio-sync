@@ -6,6 +6,8 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "MacAudioSync", targets: ["MacAudioSync"]),
+        // Linked by the App Store app target (AppStore/project.yml).
+        .library(name: "MacAudioSyncKit", targets: ["MacAudioSyncKit"]),
     ],
     targets: [
         // Real-time audio + clock code in C: ring buffer, resampler, renderer, UDP time sync.
