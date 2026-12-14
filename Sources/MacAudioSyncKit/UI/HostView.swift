@@ -441,7 +441,7 @@ struct SpeakersListView: View {
 
     private var emptyText: String {
         guard model.isHosting else { return "Start hosting to let other Macs connect." }
-        var text = "No speakers yet. On another Mac, open Mac Audio Sync and choose Speaker"
+        var text = "No speakers yet. On another Mac, open Speaker Sync and choose Speaker"
         if let name = model.advertisedName {
             text += ", then connect to “\(name)”"
             if let endpoint = model.hostEndpoints.first { text += " (or enter \(endpoint))" }

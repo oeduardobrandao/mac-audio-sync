@@ -154,7 +154,7 @@ public final class HostServer {
     /// The `bye` reason deny() sends (sealed); a Speaker receiving it stops retrying.
     static let notAcceptedReason = "not accepted"
     /// The plaintext `bye` reason for a v1 Speaker (it can't do the handshake).
-    static let legacySpeakerReason = "this Host needs Mac Audio Sync 2.0 or newer"
+    static let legacySpeakerReason = "this Host needs Speaker Sync 2.0 or newer"
 
     // MARK: Approval (pairing)
 

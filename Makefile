@@ -3,7 +3,7 @@ BUILD_DIR  := build
 APP        := $(BUILD_DIR)/$(APP_NAME).app
 BIN        := .build/release/$(APP_NAME)
 
-.PHONY: all app release debug test run zip icon clean
+.PHONY: all app release debug test run zip icon clean xcodeproj appstore-archive appstore-upload
 
 all: app
 
@@ -39,3 +39,23 @@ run: app
 
 clean:
 	rm -rf .build $(BUILD_DIR)
+
+# --- Mac App Store (Speaker Sync): sandboxed, universal, signed through the Xcode account ---
+AS_PROJECT := AppStore/SpeakerSync.xcodeproj
+AS_ARCHIVE := $(BUILD_DIR)/SpeakerSync.xcarchive
+
+xcodeproj:
+	cd AppStore && xcodegen generate --spec project.yml
+
+appstore-archive: xcodeproj
+	rm -rf "$(AS_ARCHIVE)"
+	xcodebuild -project $(AS_PROJECT) -scheme SpeakerSync -configuration Release \
+		-destination 'generic/platform=macOS' -archivePath "$(AS_ARCHIVE)" \
+		-allowProvisioningUpdates archive
+	@echo "Archived $(AS_ARCHIVE)"
+
+# Uploads the archive to App Store Connect (the app record must exist there first).
+appstore-upload:
+	xcodebuild -exportArchive -archivePath "$(AS_ARCHIVE)" \
+		-exportOptionsPlist AppStore/ExportOptions.plist -exportPath "$(BUILD_DIR)/appstore-export" \
+		-allowProvisioningUpdates
