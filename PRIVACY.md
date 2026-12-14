@@ -1,8 +1,8 @@
-# SpeakerSync Privacy Policy
+# One Speaker Privacy Policy
 
 *Last updated: December 14, 2026*
 
-SpeakerSync (shown on the Mac as "Speaker Sync") plays the same audio on several Macs in sync.
+One Speaker (shown on the Mac as "Speaker Sync") plays the same audio on several Macs in sync.
 It does not collect, store, or share any personal data, and it has no accounts, analytics,
 advertising, or tracking.
 
