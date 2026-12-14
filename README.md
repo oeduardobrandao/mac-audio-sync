@@ -1,4 +1,4 @@
-# Speaker Sync
+# One Speaker
 
 Play the same music on two (or more) Macs at the same time, in sync, so they work as one
 speaker system. Put one MacBook on **Left** and the other on **Right** and you have a stereo pair.
@@ -38,7 +38,7 @@ swift test
 
 ## Mac App Store build
 
-The App Store edition is listed as **SpeakerSync** (shown as "Speaker Sync" on the Mac) (bundle ID `com.oeduardobrandao.speakersync`,
+The App Store edition is called **One Speaker** (bundle ID `com.oeduardobrandao.speakersync`,
 team 44NSTUX8J9). It's sandboxed (network client/server, user-selected files read-only) and
 universal (Apple silicon + Intel). `make app` stays the unsandboxed development build.
 
@@ -59,7 +59,7 @@ Before each upload, raise `CURRENT_PROJECT_VERSION` (and `MARKETING_VERSION` for
 in `AppStore/project.yml`. The app record has to exist in App Store Connect first.
 
 The sandboxed app keeps its settings in its own container, so trim and other settings start over.
-On a Mac that ran the development build, macOS may ask once whether Speaker Sync may use the
+On a Mac that ran the development build, macOS may ask once whether One Speaker may use the
 existing key in the keychain (click Always Allow).
 
 ## Put it on the second Mac

@@ -13,7 +13,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "2.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
 targets:
   SpeakerSync:
     type: application
@@ -26,7 +26,7 @@ targets:
         product: MacAudioSyncKit
     settings:
       base:
-        PRODUCT_NAME: Speaker Sync
+        PRODUCT_NAME: One Speaker
         PRODUCT_BUNDLE_IDENTIFIER: com.oeduardobrandao.speakersync
         INFOPLIST_FILE: Info.plist
         CODE_SIGN_ENTITLEMENTS: SpeakerSync.entitlements

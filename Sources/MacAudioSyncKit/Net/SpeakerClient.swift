@@ -163,7 +163,7 @@ public final class SpeakerClient {
     /// The failure reason when `shouldAnswerPairing` refuses an exchange.
     public static let pairingLimitReason = "pairing limit reached"
     /// The failure reason when the Host is a v1 build, which can't read the handshake.
-    public static let olderHostReason = "the Host runs an older version of Speaker Sync: update it to 2.0"
+    public static let olderHostReason = "the Host runs an older version of One Speaker: update it to 2.0"
 
     /// Resolved peer address once connected.
     public var remoteHost: NWEndpoint.Host? {
