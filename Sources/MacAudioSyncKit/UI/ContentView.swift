@@ -85,7 +85,7 @@ struct HeaderView: View {
                     .font(.system(size: 30))
                     .foregroundStyle(.tint)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Speaker Sync")
+                    Text("One Speaker")
                         .font(.title2.weight(.semibold))
                     StatusLine(summary: StatusSummary(model: model))
                 }

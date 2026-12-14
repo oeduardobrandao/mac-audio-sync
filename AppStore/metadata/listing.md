@@ -1,4 +1,4 @@
-# App Store listing: SpeakerSync
+# App Store listing: One Speaker
 
 ## Subtitle (30)
 Play music on all your Macs
@@ -41,7 +41,7 @@ Music (secondary: Utilities)
 2026 Eduardo Brandao de Souza Suporte em Tecnologia da Informacao Ltda
 
 ## App Review notes
-SpeakerSync plays audio in sync across Macs on the same local network. Full use needs two Macs on the same Wi-Fi, but it can be checked on one Mac:
+One Speaker plays audio in sync across Macs on the same local network. Full use needs two Macs on the same Wi-Fi, but it can be checked on one Mac:
 
 1. Open the app, keep "Host" selected, choose the "Sync Test" source and click "Start Hosting". A click plays every half second.
 2. To test a second Mac: on another Mac, choose "Speaker" and click "Connect" next to the Host. Both Macs show the same six-digit code; click "Allow" on the Host. The second Mac then plays the same clicks in sync.

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Speaker Sync</string>
+	<string>One Speaker</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIconName</key>
@@ -15,7 +15,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Speaker Sync</string>
+	<string>One Speaker</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -31,12 +31,12 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Speaker Sync finds and connects to your other Macs on this network to play music on all of them in sync.</string>
+	<string>One Speaker finds and connects to your other Macs on this network to play music on all of them in sync.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_macaudiosync._tcp</string>
 	</array>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Speaker Sync captures what other apps are playing so every connected Mac can play it in sync.</string>
+	<string>One Speaker captures what other apps are playing so every connected Mac can play it in sync.</string>
 </dict>
 </plist>
